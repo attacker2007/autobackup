@@ -8,6 +8,10 @@ on:
     branches: [v3, main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -92,22 +96,47 @@ jobs:
       - name: Download Android arm64 rclone binary
         run: node scripts/download-rclone.mjs android-arm64
 
-      - name: Initialize & Build Android APK
+      - name: Initialize, Build & Sign Android APK
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1)}"
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "NDK_HOME=$NDK_HOME"
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           npm run tauri:android:init -- --ci
           npm run tauri:android:build -- --apk --target aarch64
 
-      - name: Upload Android APK
+          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*unsigned*.apk" | head -n 1)
+          if [ -z "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          fi
+          echo "Found APK: $UNSIGNED_APK"
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          mkdir -p android-dist
+
+          # Generate signing key (or use secrets if configured in repo settings)
+          keytool -genkeypair -v \
+            -keystore android-dist/release.jks \
+            -alias autobackup \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass autobackup3000 -keypass autobackup3000 \
+            -dname "CN=AutoBackup, OU=Release, O=AutoBackup, L=Earth, S=Global, C=US"
+
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" android-dist/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks android-dist/release.jks \
+            --ks-key-alias autobackup \
+            --ks-pass pass:autobackup3000 \
+            --key-pass pass:autobackup3000 \
+            --out android-dist/AutoBackup_android-arm64.apk \
+            android-dist/aligned.apk
+          "$BUILD_TOOLS/apksigner" verify android-dist/AutoBackup_android-arm64.apk
+
+      - name: Upload signed Android APK
         uses: actions/upload-artifact@v4
         with:
           name: autobackup-android-arm64
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
-          if-no-files-found: warn
+          path: android-dist/AutoBackup_android-arm64.apk
+          if-no-files-found: error
 
   release:
     needs: [desktop, android]
@@ -120,17 +149,15 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: List release assets
-        run: ls -laR release-assets
+      - name: Flatten release assets
+        run: |
+          mkdir -p flat-assets
+          find release-assets -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.apk" \) -exec cp -v {} flat-assets/ \;
+          ls -lh flat-assets
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref, '-') }}
-          files: |
-            release-assets/*.exe
-            release-assets/*.msi
-            release-assets/*.dmg
-            release-assets/*.apk
-            release-assets/**/*.apk
+          files: flat-assets/*
