@@ -1,0 +1,316 @@
+import { useCallback, useEffect, useState } from "react";
+import { ArrowLeftRight, BarChart3, Cloud, Settings, ShieldCheck } from "lucide-react";
+import { api } from "./api";
+import { I18nProvider, useI18n } from "./i18n";
+import type { Locale } from "./i18n/locales";
+import type {
+  AnalyticsSummary,
+  AppSettings,
+  DaemonStatus,
+  LiveStats,
+  PluginManifest,
+  ServiceRemote,
+  TransferJob,
+  TransferRun,
+} from "./types";
+import { formatSpeed } from "./utils/format";
+import { TransfersView } from "./views/TransfersView";
+import { ServicesView } from "./views/ServicesView";
+import { AnalyticsView } from "./views/AnalyticsView";
+import { SettingsView } from "./views/SettingsView";
+
+type TabId = "transfers" | "services" | "analytics" | "settings";
+
+const DEFAULT_SETTINGS: AppSettings = {
+  theme: "system",
+  language: "en",
+  runInBackground: true,
+  autostart: false,
+  maxConcurrentJobs: 3,
+  defaultTransfers: 8,
+  defaultCheckers: 16,
+  globalBwLimit: "",
+  sessionKeepaliveMins: 30,
+  notificationsEnabled: true,
+};
+
+const DEFAULT_LIVE_STATS: LiveStats = {
+  daemonOnline: false,
+  speedBps: 0,
+  bytesTransferred: 0,
+  totalBytes: 0,
+  transfersDone: 0,
+  errors: 0,
+  etaSeconds: null,
+  activeJobIds: [],
+  activeTransfers: [],
+};
+
+function applyTheme(theme: AppSettings["theme"]) {
+  const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+  const resolved = theme === "system" ? (prefersDark ? "dark" : "light") : theme;
+  document.documentElement.setAttribute("data-theme", resolved);
+}
+
+function AppShell({
+  settings,
+  onSaveSettings,
+}: {
+  settings: AppSettings;
+  onSaveSettings: (s: AppSettings) => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const [tab, setTab] = useState<TabId>("transfers");
+  const [jobs, setJobs] = useState<TransferJob[]>([]);
+  const [services, setServices] = useState<ServiceRemote[]>([]);
+  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+  const [runs, setRuns] = useState<TransferRun[]>([]);
+  const [daemonStatus, setDaemonStatus] = useState<DaemonStatus | null>(null);
+  const [plugins, setPlugins] = useState<PluginManifest[]>([]);
+  const [pluginsDir, setPluginsDir] = useState("");
+  const [liveStats, setLiveStats] = useState<LiveStats>(DEFAULT_LIVE_STATS);
+  const [loading, setLoading] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  const refreshCore = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [j, s, d] = await Promise.all([
+        api.listJobs(),
+        api.listServices().catch(() => []),
+        api.getDaemonStatus().catch(() => null),
+      ]);
+      setJobs(j);
+      setServices(s);
+      setDaemonStatus(d);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const refreshAnalytics = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [a, r] = await Promise.all([api.getAnalytics(14), api.listRuns(40)]);
+      setAnalytics(a);
+      setRuns(r);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const refreshPlugins = useCallback(async () => {
+    try {
+      const [p, dir] = await Promise.all([api.listPlugins(), api.getPluginsDir()]);
+      setPlugins(p);
+      setPluginsDir(dir);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshCore();
+    refreshAnalytics();
+    refreshPlugins();
+    api.getLiveStats().then(setLiveStats).catch(() => {});
+
+    let unlisten: (() => void) | undefined;
+    api
+      .onLiveStats((stats) => {
+        setLiveStats(stats);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      unlisten?.();
+    };
+  }, [refreshCore, refreshAnalytics, refreshPlugins]);
+
+  useEffect(() => {
+    if (tab === "analytics") {
+      refreshAnalytics();
+    }
+  }, [tab, refreshAnalytics]);
+
+  const handleSaveSettings = async (next: AppSettings) => {
+    await onSaveSettings(next);
+    notify(t.settings.saved);
+  };
+
+  const handleRestartDaemon = async () => {
+    const status = await api.restartDaemon();
+    setDaemonStatus(status);
+    await refreshCore();
+  };
+
+  const handleTogglePlugin = async (id: string, enabled: boolean) => {
+    await api.togglePlugin(id, enabled);
+    await refreshPlugins();
+  };
+
+  const navItems: Array<{ id: TabId; label: string; icon: typeof ArrowLeftRight }> = [
+    { id: "transfers", label: t.nav.transfers, icon: ArrowLeftRight },
+    { id: "services", label: t.nav.services, icon: Cloud },
+    { id: "analytics", label: t.nav.analytics, icon: BarChart3 },
+    { id: "settings", label: t.nav.settings, icon: Settings },
+  ];
+
+  const isBusy = liveStats.activeJobIds.length > 0;
+
+  return (
+    <div className="app-shell">
+      {/* Desktop Sidebar */}
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-icon">
+            <ShieldCheck size={19} />
+          </div>
+          <div>
+            <div className="brand-title">{t.appName}</div>
+            <div className="brand-sub">{t.appTagline}</div>
+          </div>
+        </div>
+
+        <nav className="nav-list">
+          {navItems.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              className={`nav-btn ${tab === id ? "active" : ""}`}
+              onClick={() => setTab(id)}
+            >
+              <Icon size={17} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidebar-footer">
+          <div className="status-row">
+            <span
+              className={`status-dot ${
+                !liveStats.daemonOnline ? "offline" : isBusy ? "busy" : "online"
+              }`}
+            />
+            <span>
+              {!liveStats.daemonOnline
+                ? t.status.offline
+                : isBusy
+                  ? t.status.transferring
+                  : t.status.online}
+            </span>
+          </div>
+          <div style={{ color: "var(--text-muted)" }}>
+            {isBusy ? formatSpeed(liveStats.speedBps) : daemonStatus?.rcloneVersion ?? "v3.0"}
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main className="main-content">
+        {tab === "transfers" && (
+          <TransfersView
+            jobs={jobs}
+            services={services}
+            liveStats={liveStats}
+            loading={loading}
+            onRefresh={refreshCore}
+            onNotify={notify}
+          />
+        )}
+        {tab === "services" && (
+          <ServicesView
+            services={services}
+            loading={loading}
+            onRefresh={refreshCore}
+            onNotify={notify}
+          />
+        )}
+        {tab === "analytics" && (
+          <AnalyticsView
+            analytics={analytics}
+            runs={runs}
+            loading={loading}
+            onRefresh={refreshAnalytics}
+          />
+        )}
+        {tab === "settings" && (
+          <SettingsView
+            settings={settings}
+            daemonStatus={daemonStatus}
+            plugins={plugins}
+            pluginsDir={pluginsDir}
+            onSaveSettings={handleSaveSettings}
+            onRestartDaemon={handleRestartDaemon}
+            onTogglePlugin={handleTogglePlugin}
+          />
+        )}
+      </main>
+
+      {/* Mobile Bottom Navigation (Android / Small Viewports) */}
+      <nav className="mobile-nav">
+        {navItems.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            className={`mobile-nav-btn ${tab === id ? "active" : ""}`}
+            onClick={() => setTab(id)}
+          >
+            <Icon size={19} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}
+
+export function App() {
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+
+  useEffect(() => {
+    api
+      .getSettings()
+      .then((loaded) => {
+        setSettings(loaded);
+        applyTheme(loaded.theme);
+      })
+      .catch(() => {
+        applyTheme(DEFAULT_SETTINGS.theme);
+      });
+  }, []);
+
+  useEffect(() => {
+    applyTheme(settings.theme);
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const listener = () => {
+      if (settings.theme === "system") applyTheme("system");
+    };
+    mq?.addEventListener?.("change", listener);
+    return () => mq?.removeEventListener?.("change", listener);
+  }, [settings.theme]);
+
+  const handleSaveSettings = async (next: AppSettings) => {
+    const saved = await api.saveSettings(next);
+    setSettings(saved);
+  };
+
+  return (
+    <I18nProvider
+      locale={(settings.language as Locale) || "en"}
+      onChangeLocale={(lang) => setSettings((prev) => ({ ...prev, language: lang }))}
+    >
+      <AppShell settings={settings} onSaveSettings={handleSaveSettings} />
+    </I18nProvider>
+  );
+}
+export default App;

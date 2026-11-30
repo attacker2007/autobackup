@@ -1,0 +1,616 @@
+import React, { useState } from "react";
+import {
+  ArrowRight,
+  FolderOpen,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from "lucide-react";
+import { api } from "../api";
+import { useI18n } from "../i18n";
+import type {
+  CreateJobInput,
+  LiveStats,
+  ServiceRemote,
+  TransferJob,
+  TransferMode,
+} from "../types";
+import { formatBytes, formatSpeed, formatTimestamp } from "../utils/format";
+
+interface TransfersViewProps {
+  jobs: TransferJob[];
+  services: ServiceRemote[];
+  liveStats: LiveStats;
+  loading: boolean;
+  onRefresh: () => Promise<void>;
+  onNotify: (msg: string) => void;
+}
+
+const SCHEDULE_PRESETS = [
+  { value: "", key: "scheduleManual" as const },
+  { value: "*/15 * * * *", key: "schedule15m" as const },
+  { value: "0 * * * *", key: "scheduleHourly" as const },
+  { value: "0 2 * * *", key: "scheduleDaily" as const },
+  { value: "0 3 * * 0", key: "scheduleWeekly" as const },
+];
+
+const EMPTY_FORM: CreateJobInput = {
+  name: "",
+  sourceRemote: "local",
+  sourcePath: "",
+  destRemote: "",
+  destPath: "",
+  mode: "sync",
+  scheduleCron: "0 * * * *",
+  enabled: true,
+  transfers: 8,
+  checkers: 16,
+  bwLimit: "",
+};
+
+export function TransfersView({
+  jobs,
+  services,
+  liveStats,
+  loading,
+  onRefresh,
+  onNotify,
+}: TransfersViewProps) {
+  const { t, locale } = useI18n();
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [form, setForm] = useState<CreateJobInput>(EMPTY_FORM);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busyJobId, setBusyJobId] = useState<string | null>(null);
+
+  const openCreate = () => {
+    setEditingId(null);
+    setForm({
+      ...EMPTY_FORM,
+      destRemote: services[0]?.name ?? "local",
+    });
+    setError(null);
+    setModalOpen(true);
+  };
+
+  const openEdit = (job: TransferJob) => {
+    setEditingId(job.id);
+    setForm({
+      name: job.name,
+      sourceRemote: job.sourceRemote,
+      sourcePath: job.sourcePath,
+      destRemote: job.destRemote,
+      destPath: job.destPath,
+      mode: job.mode,
+      scheduleCron: job.scheduleCron,
+      enabled: job.enabled,
+      transfers: job.transfers,
+      checkers: job.checkers,
+      bwLimit: job.bwLimit,
+    });
+    setError(null);
+    setModalOpen(true);
+  };
+
+  const handleBrowse = async (field: "sourcePath" | "destPath") => {
+    try {
+      const folder = await api.pickFolder();
+      if (folder) {
+        setForm((prev) => ({ ...prev, [field]: folder }));
+      }
+    } catch {
+      // Dialog cancelled or unsupported on platform
+    }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      if (editingId) {
+        await api.updateJob(editingId, form);
+      } else {
+        await api.createJob(form);
+      }
+      setModalOpen(false);
+      await onRefresh();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRun = async (id: string) => {
+    setBusyJobId(id);
+    try {
+      await api.runJobNow(id);
+      await onRefresh();
+    } catch (err) {
+      onNotify(`${t.common.error}: ${String(err)}`);
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
+  const handleStop = async (id: string) => {
+    setBusyJobId(id);
+    try {
+      await api.stopJobNow(id);
+      await onRefresh();
+    } catch (err) {
+      onNotify(`${t.common.error}: ${String(err)}`);
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
+  const handleToggle = async (job: TransferJob) => {
+    try {
+      await api.toggleJob(job.id, !job.enabled);
+      await onRefresh();
+    } catch (err) {
+      onNotify(`${t.common.error}: ${String(err)}`);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    if (!window.confirm(t.transfers.confirmDelete)) return;
+    try {
+      await api.deleteJob(id);
+      await onRefresh();
+    } catch (err) {
+      onNotify(`${t.common.error}: ${String(err)}`);
+    }
+  };
+
+  const statusBadgeClass = (status: string) => {
+    if (status === "running") return "badge badge-accent";
+    if (status === "success") return "badge badge-success";
+    if (status === "failed") return "badge badge-danger";
+    if (status === "cancelled") return "badge badge-warning";
+    return "badge";
+  };
+
+  const modeLabel = (mode: TransferMode) => {
+    if (mode === "move") return t.transfers.modeMove;
+    if (mode === "sync") return t.transfers.modeSync;
+    return t.transfers.modeCopy;
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">{t.transfers.title}</h1>
+          <p className="page-subtitle">{t.transfers.subtitle}</p>
+        </div>
+        <div className="header-actions">
+          <button className="btn" onClick={onRefresh} disabled={loading}>
+            <RefreshCw size={15} />
+          </button>
+          <button className="btn btn-primary" onClick={openCreate}>
+            <Plus size={15} />
+            {t.transfers.newJob}
+          </button>
+        </div>
+      </div>
+
+      {/* Live Engine KPI Bar */}
+      <div className="kpi-grid">
+        <div className="kpi-card">
+          <span className="kpi-label">{t.transfers.throughput}</span>
+          <span className="kpi-value">{formatSpeed(liveStats.speedBps)}</span>
+          <span className="kpi-meta">{formatBytes(liveStats.bytesTransferred)}</span>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">{t.transfers.activeJobs}</span>
+          <span className="kpi-value">{liveStats.activeJobIds.length}</span>
+          <span className="kpi-meta">
+            {liveStats.daemonOnline ? t.status.online : t.status.offline}
+          </span>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">{t.transfers.filesDone}</span>
+          <span className="kpi-value">{liveStats.transfersDone}</span>
+          <span className="kpi-meta">
+            {liveStats.activeTransfers.length} {t.transfers.activeTransfers}
+          </span>
+        </div>
+      </div>
+
+      {/* Active File Transfers */}
+      {liveStats.activeTransfers.length > 0 && (
+        <div className="card" style={{ marginBottom: 18 }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: 12,
+            }}
+          >
+            <strong>{t.transfers.activeTransfers}</strong>
+            <span className="badge badge-accent">{formatSpeed(liveStats.speedBps)}</span>
+          </div>
+          <div className="stack">
+            {liveStats.activeTransfers.map((item, idx) => (
+              <div key={`${item.name}-${idx}`}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 12.5,
+                    marginBottom: 4,
+                    gap: 12,
+                  }}
+                >
+                  <span
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {item.name}
+                  </span>
+                  <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>
+                    {formatSpeed(item.speed)} · {Math.round(item.percentage)}%
+                  </span>
+                </div>
+                <div className="progress-track">
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${Math.min(100, Math.max(0, item.percentage))}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Jobs List */}
+      {jobs.length === 0 ? (
+        <div className="card empty-state">
+          <h3>{t.transfers.emptyTitle}</h3>
+          <p>{t.transfers.emptyDesc}</p>
+          <button className="btn btn-primary" onClick={openCreate}>
+            <Plus size={15} />
+            {t.transfers.newJob}
+          </button>
+        </div>
+      ) : (
+        <div className="stack">
+          {jobs.map((job) => {
+            const isRunning =
+              liveStats.activeJobIds.includes(job.id) || job.lastStatus === "running";
+            const statusKey = (isRunning ? "running" : job.lastStatus) as keyof typeof t.status;
+            const statusLabel = t.status[statusKey] ?? job.lastStatus;
+
+            return (
+              <div key={job.id} className="card">
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "flex-start",
+                    gap: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong style={{ fontSize: 15 }}>{job.name}</strong>
+                      <span className="badge badge-accent">{modeLabel(job.mode)}</span>
+                      <span className={statusBadgeClass(isRunning ? "running" : job.lastStatus)}>
+                        {statusLabel}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        marginTop: 8,
+                        fontSize: 13,
+                        color: "var(--text-secondary)",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <code>
+                        {job.sourceRemote === "local"
+                          ? job.sourcePath
+                          : `${job.sourceRemote}:${job.sourcePath}`}
+                      </code>
+                      <ArrowRight size={14} style={{ flexShrink: 0 }} />
+                      <code>
+                        {job.destRemote === "local"
+                          ? job.destPath
+                          : `${job.destRemote}:${job.destPath}`}
+                      </code>
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: 16,
+                        marginTop: 8,
+                        fontSize: 12,
+                        color: "var(--text-muted)",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span>
+                        {t.transfers.lastRun}: {formatTimestamp(job.lastRunAt, locale)}
+                      </span>
+                      {job.enabled && job.scheduleCron && (
+                        <span>
+                          {t.transfers.nextRun}: {formatTimestamp(job.nextRunAt, locale)}
+                        </span>
+                      )}
+                      <span>
+                        {job.transfers}× {t.transfers.threads}
+                      </span>
+                      {job.bwLimit && <span>{job.bwLimit}</span>}
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {isRunning ? (
+                      <button
+                        className="btn btn-danger btn-sm"
+                        onClick={() => handleStop(job.id)}
+                        disabled={busyJobId === job.id}
+                      >
+                        <Pause size={14} />
+                        {t.transfers.stop}
+                      </button>
+                    ) : (
+                      <button
+                        className="btn btn-primary btn-sm"
+                        onClick={() => handleRun(job.id)}
+                        disabled={busyJobId === job.id}
+                      >
+                        <Play size={14} />
+                        {t.transfers.runNow}
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => handleToggle(job)}
+                      title={t.transfers.enabled}
+                    >
+                      {job.enabled ? "ON" : "OFF"}
+                    </button>
+                    <button
+                      className="icon-btn"
+                      onClick={() => openEdit(job)}
+                      aria-label={t.transfers.edit}
+                    >
+                      <Pencil size={14} />
+                    </button>
+                    <button
+                      className="icon-btn"
+                      onClick={() => handleDelete(job.id)}
+                      aria-label={t.transfers.delete}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Create / Edit Job Modal */}
+      {modalOpen && (
+        <div className="modal-backdrop" onClick={() => setModalOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title">
+                {editingId ? t.transfers.editJob : t.transfers.newJob}
+              </h2>
+              <button className="icon-btn" onClick={() => setModalOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            {error && <div className="alert-banner">{error}</div>}
+
+            <form onSubmit={handleSave}>
+              <div className="form-grid">
+                <div className="field full">
+                  <label>{t.transfers.jobName}</label>
+                  <input
+                    className="input"
+                    required
+                    placeholder={t.transfers.jobNamePlaceholder}
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  />
+                </div>
+
+                {/* Source Endpoint */}
+                <div className="field">
+                  <label>{t.transfers.sourceService}</label>
+                  <select
+                    className="select"
+                    value={form.sourceRemote}
+                    onChange={(e) => setForm({ ...form, sourceRemote: e.target.value })}
+                  >
+                    <option value="local">{t.transfers.localStorage}</option>
+                    {services.map((s) => (
+                      <option key={s.name} value={s.name}>
+                        {s.name} ({s.providerType})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label>{t.transfers.sourcePath}</label>
+                  <div className="input-row">
+                    <input
+                      className="input"
+                      placeholder={form.sourceRemote === "local" ? "C:/Users/..." : "Photos/2026"}
+                      value={form.sourcePath}
+                      onChange={(e) => setForm({ ...form, sourcePath: e.target.value })}
+                    />
+                    {form.sourceRemote === "local" && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => handleBrowse("sourcePath")}
+                        title={t.transfers.browse}
+                      >
+                        <FolderOpen size={15} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Destination Endpoint */}
+                <div className="field">
+                  <label>{t.transfers.destService}</label>
+                  <select
+                    className="select"
+                    value={form.destRemote}
+                    onChange={(e) => setForm({ ...form, destRemote: e.target.value })}
+                  >
+                    <option value="local">{t.transfers.localStorage}</option>
+                    {services.map((s) => (
+                      <option key={s.name} value={s.name}>
+                        {s.name} ({s.providerType})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label>{t.transfers.destPath}</label>
+                  <div className="input-row">
+                    <input
+                      className="input"
+                      placeholder={form.destRemote === "local" ? "D:/Backups" : "Backups/Photos"}
+                      value={form.destPath}
+                      onChange={(e) => setForm({ ...form, destPath: e.target.value })}
+                    />
+                    {form.destRemote === "local" && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => handleBrowse("destPath")}
+                        title={t.transfers.browse}
+                      >
+                        <FolderOpen size={15} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Mode */}
+                <div className="field">
+                  <label>{t.analytics.colMode}</label>
+                  <select
+                    className="select"
+                    value={form.mode}
+                    onChange={(e) =>
+                      setForm({ ...form, mode: e.target.value as TransferMode })
+                    }
+                  >
+                    <option value="copy">{t.transfers.modeCopy}</option>
+                    <option value="sync">{t.transfers.modeSync}</option>
+                    <option value="move">{t.transfers.modeMove}</option>
+                  </select>
+                </div>
+
+                {/* Schedule */}
+                <div className="field">
+                  <label>{t.transfers.schedule}</label>
+                  <select
+                    className="select"
+                    value={
+                      SCHEDULE_PRESETS.some((p) => p.value === form.scheduleCron)
+                        ? form.scheduleCron
+                        : "__custom__"
+                    }
+                    onChange={(e) => {
+                      if (e.target.value !== "__custom__") {
+                        setForm({ ...form, scheduleCron: e.target.value });
+                      }
+                    }}
+                  >
+                    {SCHEDULE_PRESETS.map((p) => (
+                      <option key={p.key} value={p.value}>
+                        {t.transfers[p.key]}
+                      </option>
+                    ))}
+                    <option value="__custom__">{t.transfers.scheduleCustom}</option>
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label>{t.transfers.threads}</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={64}
+                    value={form.transfers ?? 8}
+                    onChange={(e) =>
+                      setForm({ ...form, transfers: Number(e.target.value) || 8 })
+                    }
+                  />
+                </div>
+
+                <div className="field">
+                  <label>{t.transfers.bwLimit}</label>
+                  <input
+                    className="input"
+                    placeholder="e.g. 50M"
+                    value={form.bwLimit ?? ""}
+                    onChange={(e) => setForm({ ...form, bwLimit: e.target.value })}
+                  />
+                </div>
+
+                <div className="field full">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={form.enabled}
+                      onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
+                    />
+                    <span>{t.transfers.enabled}</span>
+                  </label>
+                </div>
+              </div>
+
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setModalOpen(false)}
+                >
+                  {t.transfers.cancel}
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={saving}>
+                  {saving ? t.common.loading : t.transfers.save}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,154 @@
+export type TransferMode = "copy" | "sync" | "move";
+
+export interface TransferJob {
+  id: string;
+  name: string;
+  sourceRemote: string;
+  sourcePath: string;
+  destRemote: string;
+  destPath: string;
+  mode: TransferMode;
+  scheduleCron: string;
+  enabled: boolean;
+  transfers: number;
+  checkers: number;
+  bwLimit: string;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  lastStatus: string;
+  createdAt: string;
+}
+
+export interface CreateJobInput {
+  name: string;
+  sourceRemote: string;
+  sourcePath: string;
+  destRemote: string;
+  destPath: string;
+  mode: TransferMode;
+  scheduleCron: string;
+  enabled: boolean;
+  transfers?: number;
+  checkers?: number;
+  bwLimit?: string;
+}
+
+export interface SessionHealth {
+  status: "healthy" | "refreshing" | "auth_required" | "offline" | "unknown";
+  lastChecked: string | null;
+  message: string | null;
+  usedBytes: number | null;
+  totalBytes: number | null;
+}
+
+export interface ServiceRemote {
+  name: string;
+  providerType: string;
+  health: SessionHealth;
+}
+
+export interface CreateRemoteInput {
+  name: string;
+  providerType: string;
+  parameters: Record<string, string>;
+}
+
+export interface TransferRun {
+  id: string;
+  jobId: string;
+  jobName: string;
+  mode: string;
+  sourceLabel: string;
+  destLabel: string;
+  status: string;
+  bytesTransferred: number;
+  filesTransferred: number;
+  avgSpeedBps: number;
+  peakSpeedBps: number;
+  durationMs: number;
+  errorMessage: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface ActiveTransferItem {
+  name: string;
+  size: number;
+  bytes: number;
+  percentage: number;
+  speed: number;
+  eta: number | null;
+  group: string | null;
+}
+
+export interface LiveStats {
+  daemonOnline: boolean;
+  speedBps: number;
+  bytesTransferred: number;
+  totalBytes: number;
+  transfersDone: number;
+  errors: number;
+  etaSeconds: number | null;
+  activeJobIds: string[];
+  activeTransfers: ActiveTransferItem[];
+}
+
+export interface DailyStat {
+  date: string;
+  bytesTransferred: number;
+  filesTransferred: number;
+  runsCount: number;
+  successCount: number;
+}
+
+export interface ServiceStat {
+  service: string;
+  bytesTransferred: number;
+  runsCount: number;
+}
+
+export interface AnalyticsSummary {
+  totalBytesAllTime: number;
+  totalBytes30d: number;
+  totalBytesToday: number;
+  totalFilesAllTime: number;
+  totalRuns: number;
+  successRate: number;
+  avgSpeedBps: number;
+  peakSpeedBps: number;
+  daily: DailyStat[];
+  byService: ServiceStat[];
+}
+
+export interface AppSettings {
+  theme: "system" | "light" | "dark";
+  language: "en" | "ar" | "es";
+  runInBackground: boolean;
+  autostart: boolean;
+  maxConcurrentJobs: number;
+  defaultTransfers: number;
+  defaultCheckers: number;
+  globalBwLimit: string;
+  sessionKeepaliveMins: number;
+  notificationsEnabled: boolean;
+}
+
+export interface PluginManifest {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string | null;
+  hooks: string[];
+  enabled: boolean;
+  entry: string | null;
+}
+
+export interface DaemonStatus {
+  online: boolean;
+  rcloneVersion: string | null;
+  configPath: string;
+  uptimeSeconds: number;
+  restartCount: number;
+  platform: string;
+}
