@@ -78,11 +78,6 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK
-        run: sdkmanager "ndk;27.0.12077973"
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -99,8 +94,12 @@ jobs:
 
       - name: Initialize & Build Android APK
         env:
-          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "NDK_HOME=$NDK_HOME"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           npm run tauri:android:init -- --ci
           npm run tauri:android:build -- --apk --target aarch64
 

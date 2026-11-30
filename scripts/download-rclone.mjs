@@ -83,7 +83,7 @@ fs.rmSync(tmpDir, { recursive: true, force: true });
 fs.mkdirSync(tmpDir, { recursive: true });
 
 if (process.platform === "win32") {
-  execSync(`powershell -Command "Expand-Archive -Path '${tmpZip}' -DestinationPath '${tmpDir}' -Force"`);
+  execSync(`tar -xf "${tmpZip}" -C "${tmpDir}"`);
 } else {
   execSync(`unzip -q -o "${tmpZip}" -d "${tmpDir}"`);
 }
