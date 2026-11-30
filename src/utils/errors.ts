@@ -24,6 +24,18 @@ export function diagnoseError(err: unknown): ErrorGuidance {
     };
   }
 
+  if (lower.includes("pcloud") || lower.includes("eapi.pcloud") || lower.includes("2000") || lower.includes("log in failed")) {
+    return {
+      title: "pCloud region or authentication mismatch",
+      steps: [
+        "Make sure you selected the correct pCloud Data Region: EU accounts MUST use 'EU (eapi.pcloud.com)' and US accounts MUST use 'US (api.pcloud.com)'.",
+        "If OAuth sign-in is blocked on your device, switch Provider to 'pCloud (WebDAV)' and use https://ewebdav.pcloud.com (EU) or https://webdav.pcloud.com (US) with your pCloud email & password.",
+        "If 2FA is enabled on pCloud WebDAV, use an app-specific password or link via Desktop + QR Device Pairing.",
+      ],
+      raw,
+    };
+  }
+
   if (lower.includes("oauth") || lower.includes("token") || lower.includes("401") || lower.includes("invalid_grant") || lower.includes("unauthorized") || lower.includes("mobile intent")) {
     return {
       title: "Cloud authentication needs attention",

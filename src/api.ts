@@ -59,6 +59,10 @@ export const api = {
     invoke<PairingExport>("export_pairing", { pin, remotes }),
   importPairing: (payload: string, pin: string) =>
     invoke<number>("import_pairing", { payload, pin }),
+  syncServicesPush: (hubRemote: string, passphrase: string) =>
+    invoke<number>("sync_services_push", { hubRemote, passphrase }),
+  syncServicesPull: (hubRemote: string, passphrase: string) =>
+    invoke<number>("sync_services_pull", { hubRemote, passphrase }),
   importRcloneConfig: (path: string) => invoke<number>("import_rclone_config", { path }),
 
   // Analytics & History

@@ -582,6 +582,36 @@ impl RcloneDaemon {
         self.create_remote(&input.name, "crypt", params).await
     }
 
+    /// Uploads or downloads a single file via `rclone copyto` (used by encrypted cloud-config-sync plugin).
+    pub async fn copy_single_file(&self, src: &str, dst: &str) -> Result<(), String> {
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg("copyto")
+            .arg(src)
+            .arg(dst)
+            .arg("--config")
+            .arg(&self.config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("Failed to sync config file: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Cloud config sync failed: {}",
+                stderr.lines().last().unwrap_or("unknown error")
+            ));
+        }
+        Ok(())
+    }
+
     async fn obscure_secret(&self, plain: &str) -> Result<String, String> {
         let mut cmd = Command::new(&self.binary_path);
         cmd.arg("obscure")

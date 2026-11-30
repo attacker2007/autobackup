@@ -309,6 +309,8 @@ pub struct PkceOAuthInput {
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub broker_url: Option<String>,
+    /// Optional region/hostname (e.g. "eapi.pcloud.com" for pCloud EU vs "api.pcloud.com" for US)
+    pub hostname: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

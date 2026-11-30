@@ -263,6 +263,74 @@ pub async fn import_pairing(
 }
 
 #[tauri::command]
+pub async fn sync_services_push(
+    state: State<'_, AppState>,
+    hub_remote: String,
+    passphrase: String,
+) -> Result<usize, String> {
+    if passphrase.trim().len() < 6 {
+        return Err("Sync passphrase must be at least 6 characters".into());
+    }
+    let bundle = export_pairing_bundle(state.daemon.config_path(), &passphrase, None)?;
+    let tmp_file = state
+        .daemon
+        .config_path()
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(".ab3_sync_push.tmp");
+    std::fs::write(&tmp_file, &bundle.payload)
+        .map_err(|e| format!("Failed to prepare encrypted sync file: {e}"))?;
+
+    let remote_dst = format!(
+        "{}:AutoBackupSync/services.ab3sync",
+        hub_remote.trim().trim_end_matches(':')
+    );
+    let res = state
+        .daemon
+        .copy_single_file(&tmp_file.to_string_lossy(), &remote_dst)
+        .await;
+    let _ = std::fs::remove_file(&tmp_file);
+    res?;
+    Ok(bundle.remote_count)
+}
+
+#[tauri::command]
+pub async fn sync_services_pull(
+    state: State<'_, AppState>,
+    hub_remote: String,
+    passphrase: String,
+) -> Result<usize, String> {
+    if passphrase.trim().len() < 6 {
+        return Err("Sync passphrase must be at least 6 characters".into());
+    }
+    let tmp_file = state
+        .daemon
+        .config_path()
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(".ab3_sync_pull.tmp");
+    let remote_src = format!(
+        "{}:AutoBackupSync/services.ab3sync",
+        hub_remote.trim().trim_end_matches(':')
+    );
+    let dl = state
+        .daemon
+        .copy_single_file(&remote_src, &tmp_file.to_string_lossy())
+        .await;
+    if let Err(e) = dl {
+        let _ = std::fs::remove_file(&tmp_file);
+        return Err(e);
+    }
+    let payload = std::fs::read_to_string(&tmp_file)
+        .map_err(|e| format!("Failed to read downloaded sync file: {e}"))?;
+    let _ = std::fs::remove_file(&tmp_file);
+
+    let imported = import_pairing_bundle(state.daemon.config_path(), &payload, &passphrase)?;
+    state.sessions.refresh_all_sessions().await;
+    Ok(imported)
+}
+
+#[tauri::command]
 pub async fn import_rclone_config(
     state: State<'_, AppState>,
     path: String,

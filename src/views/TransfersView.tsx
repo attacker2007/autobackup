@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { ActionMenu, type ActionMenuItem } from "../components/ActionMenu";
 import { ErrorCard } from "../components/ErrorCard";
 import { Hint } from "../components/Hint";
 import { useI18n } from "../i18n";
@@ -450,44 +451,46 @@ export function TransfersView({
                     >
                       {job.enabled ? "ON" : "OFF"}
                     </button>
-                    {hasDryRun && (
-                      <button
-                        className="icon-btn"
-                        onClick={() => handlePreview(job)}
-                        disabled={busyJobId === job.id || isRunning}
-                        title={t.tooltips.previewJob}
-                        aria-label={t.transfers.preview}
-                      >
-                        <Eye size={14} />
-                      </button>
-                    )}
-                    {hasIntegrity && (
-                      <button
-                        className="icon-btn"
-                        onClick={() => handleVerify(job)}
-                        disabled={busyJobId === job.id || isRunning}
-                        title={t.tooltips.verifyJob}
-                        aria-label={t.transfers.verify}
-                      >
-                        <ShieldCheck size={14} />
-                      </button>
-                    )}
-                    <button
-                      className="icon-btn"
-                      onClick={() => openEdit(job)}
-                      title={t.tooltips.editJob}
-                      aria-label={t.transfers.edit}
-                    >
-                      <Pencil size={14} />
-                    </button>
-                    <button
-                      className="icon-btn"
-                      onClick={() => handleDelete(job.id)}
-                      title={t.tooltips.deleteJob}
-                      aria-label={t.transfers.delete}
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                    <ActionMenu
+                      label={t.common.more}
+                      items={[
+                        ...(hasDryRun
+                          ? [
+                              {
+                                label: t.transfers.preview,
+                                title: t.tooltips.previewJob,
+                                icon: <Eye size={14} />,
+                                disabled: busyJobId === job.id || isRunning,
+                                onClick: () => handlePreview(job),
+                              } as ActionMenuItem,
+                            ]
+                          : []),
+                        ...(hasIntegrity
+                          ? [
+                              {
+                                label: t.transfers.verify,
+                                title: t.tooltips.verifyJob,
+                                icon: <ShieldCheck size={14} />,
+                                disabled: busyJobId === job.id || isRunning,
+                                onClick: () => handleVerify(job),
+                              } as ActionMenuItem,
+                            ]
+                          : []),
+                        {
+                          label: t.transfers.edit,
+                          title: t.tooltips.editJob,
+                          icon: <Pencil size={14} />,
+                          onClick: () => openEdit(job),
+                        },
+                        {
+                          label: t.transfers.delete,
+                          title: t.tooltips.deleteJob,
+                          icon: <Trash2 size={14} />,
+                          danger: true,
+                          onClick: () => handleDelete(job.id),
+                        },
+                      ]}
+                    />
                   </div>
                 </div>
               </div>

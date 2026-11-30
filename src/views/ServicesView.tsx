@@ -2,7 +2,9 @@ import React, { useState } from "react";
 import {
   CheckCircle2,
   Cloud,
+  CloudCog,
   Copy,
+  Download,
   ExternalLink,
   Lock,
   Plus,
@@ -14,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { ActionMenu, type ActionMenuItem } from "../components/ActionMenu";
 import { ErrorCard } from "../components/ErrorCard";
 import { Hint } from "../components/Hint";
 import { useI18n } from "../i18n";
@@ -40,7 +43,20 @@ const PROVIDERS: ProviderPreset[] = [
   { id: "drive", rcloneType: "drive", label: "Google Drive", auth: "oauth" },
   { id: "onedrive", rcloneType: "onedrive", label: "Microsoft OneDrive", auth: "oauth" },
   { id: "dropbox", rcloneType: "dropbox", label: "Dropbox", auth: "oauth" },
-  { id: "pcloud", rcloneType: "pcloud", label: "pCloud", auth: "oauth" },
+  {
+    id: "pcloud",
+    rcloneType: "pcloud",
+    label: "pCloud (OAuth — US / EU)",
+    auth: "oauth",
+    defaults: { hostname: "api.pcloud.com" },
+  },
+  {
+    id: "pcloud_webdav",
+    rcloneType: "webdav",
+    label: "pCloud (WebDAV — Zero-OAuth)",
+    auth: "webdav",
+    defaults: { vendor: "other", url: "https://ewebdav.pcloud.com" },
+  },
   { id: "box", rcloneType: "box", label: "Box", auth: "oauth" },
   {
     id: "r2",
@@ -91,9 +107,13 @@ export function ServicesView({
   const { t, locale } = useI18n();
   const hasVaultPlugin = enabledPlugins.has("crypt-vault");
   const hasPairingPlugin = enabledPlugins.has("qr-device-pairing");
+  const hasCloudSyncPlugin = enabledPlugins.has("cloud-config-sync");
   const [modalOpen, setModalOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncHub, setSyncHub] = useState("");
+  const [syncPass, setSyncPass] = useState("");
 
   const [name, setName] = useState("");
   const [providerId, setProviderId] = useState<string>("drive");
@@ -131,6 +151,7 @@ export function ServicesView({
         providerType: selectedProvider.rcloneType,
         clientId: params.client_id || undefined,
         clientSecret: params.client_secret || undefined,
+        hostname: params.hostname || selectedProvider.defaults?.hostname || undefined,
       });
       setParams((prev) => ({ ...prev, token }));
     } catch (err) {
@@ -216,6 +237,37 @@ export function ServicesView({
     }
   };
 
+  const handleSyncPush = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const count = await api.syncServicesPush(syncHub, syncPass);
+      onNotify(`${t.services.syncPushed} (${count})`);
+      setSyncOpen(false);
+      setSyncPass("");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSyncPull = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const count = await api.syncServicesPull(syncHub, syncPass);
+      onNotify(`${t.services.syncPulled}: ${count}`);
+      setSyncOpen(false);
+      setSyncPass("");
+      await onRefresh();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleImport = async () => {
     try {
       const file = await api.pickConfFile();
@@ -287,45 +339,6 @@ export function ServicesView({
             <RefreshCw size={15} />
             {t.services.refreshAll}
           </button>
-          {hasPairingPlugin && (
-            <button
-              className="btn"
-              onClick={() => {
-                setError(null);
-                setPairExport(null);
-                setPairOpen(true);
-              }}
-              title={t.tooltips.pairDevices}
-            >
-              <QrCode size={15} />
-              {t.services.pairDevices}
-            </button>
-          )}
-          {hasVaultPlugin && services.length > 0 && (
-            <button
-              className="btn"
-              onClick={() => {
-                setError(null);
-                setVaultForm((prev) => ({
-                  ...prev,
-                  baseRemote: prev.baseRemote || services[0]?.name || "",
-                }));
-                setVaultOpen(true);
-              }}
-              title={t.tooltips.addVault}
-            >
-              <Lock size={15} />
-              {t.services.addVault}
-            </button>
-          )}
-          <button
-            className="btn"
-            onClick={handleImport}
-            title={t.tooltips.importConfig}
-          >
-            <Upload size={15} />
-            {t.services.importConfig}
-          </button>
           <button
             className="btn btn-primary"
             onClick={() => {
@@ -337,6 +350,61 @@ export function ServicesView({
             <Plus size={15} />
             {t.services.addService}
           </button>
+          <ActionMenu
+            label={t.common.more}
+            items={[
+              {
+                label: t.services.importConfig,
+                title: t.tooltips.importConfig,
+                icon: <Upload size={14} />,
+                onClick: handleImport,
+              },
+              ...(hasCloudSyncPlugin && services.length > 0
+                ? [
+                    {
+                      label: t.services.syncDevices,
+                      icon: <CloudCog size={14} />,
+                      onClick: () => {
+                        setError(null);
+                        setSyncHub((prev) => prev || services[0]?.name || "");
+                        setSyncOpen(true);
+                      },
+                    } as ActionMenuItem,
+                  ]
+                : []),
+              ...(hasPairingPlugin
+                ? [
+                    {
+                      label: t.services.pairDevices,
+                      title: t.tooltips.pairDevices,
+                      icon: <QrCode size={14} />,
+                      onClick: () => {
+                        setError(null);
+                        setPairExport(null);
+                        setPairOpen(true);
+                      },
+                    } as ActionMenuItem,
+                  ]
+                : []),
+              ...(hasVaultPlugin && services.length > 0
+                ? [
+                    {
+                      label: t.services.addVault,
+                      title: t.tooltips.addVault,
+                      icon: <Lock size={14} />,
+                      onClick: () => {
+                        setError(null);
+                        setVaultForm((prev) => ({
+                          ...prev,
+                          baseRemote: prev.baseRemote || services[0]?.name || "",
+                        }));
+                        setVaultOpen(true);
+                      },
+                    } as ActionMenuItem,
+                  ]
+                : []),
+            ]}
+          />
         </div>
       </div>
 
@@ -513,6 +581,21 @@ export function ServicesView({
 
                 {selectedProvider.auth === "oauth" && (
                   <>
+                    {selectedProvider.rcloneType === "pcloud" && (
+                      <div className="field full">
+                        <label>{t.services.pcloudRegion}</label>
+                        <select
+                          className="select"
+                          value={params.hostname ?? "api.pcloud.com"}
+                          onChange={(e) =>
+                            setParams({ ...params, hostname: e.target.value })
+                          }
+                        >
+                          <option value="api.pcloud.com">United States (api.pcloud.com)</option>
+                          <option value="eapi.pcloud.com">Europe (eapi.pcloud.com)</option>
+                        </select>
+                      </div>
+                    )}
                     <div className="field">
                       <label className="label-with-hint">
                         <span>{t.services.customClientId}</span>
@@ -945,6 +1028,66 @@ export function ServicesView({
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+      {/* Encrypted Multi-Device Config Sync Modal (cloud-config-sync plugin) */}
+      {syncOpen && (
+        <div className="modal-backdrop" onClick={() => setSyncOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title">{t.services.syncTitle}</h2>
+              <button className="icon-btn" onClick={() => setSyncOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <ErrorCard error={error} onDismiss={() => setError(null)} />
+            <div className="stack">
+              <div className="field">
+                <label>{t.services.syncHub}</label>
+                <select
+                  className="select"
+                  value={syncHub}
+                  onChange={(e) => setSyncHub(e.target.value)}
+                >
+                  {services.map((s) => (
+                    <option key={s.name} value={s.name}>
+                      {s.name} ({s.providerType})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>{t.services.syncPassphrase}</label>
+                <input
+                  className="input"
+                  type="password"
+                  minLength={6}
+                  value={syncPass}
+                  onChange={(e) => setSyncPass(e.target.value)}
+                />
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={saving || !syncHub || syncPass.length < 6}
+                  onClick={handleSyncPush}
+                >
+                  <Upload size={14} />
+                  {t.services.syncPush}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={saving || !syncHub || syncPass.length < 6}
+                  onClick={handleSyncPull}
+                >
+                  <Download size={14} />
+                  {t.services.syncPull}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

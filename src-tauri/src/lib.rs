@@ -257,6 +257,8 @@ pub fn run() {
             commands::create_crypt_vault,
             commands::export_pairing,
             commands::import_pairing,
+            commands::sync_services_push,
+            commands::sync_services_pull,
             commands::import_rclone_config,
             commands::get_analytics,
             commands::list_runs,

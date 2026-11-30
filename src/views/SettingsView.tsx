@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Download, FileUp, Link2, Plus, Puzzle, RotateCw, Save, Trash2 } from "lucide-react";
+import { Download, FileUp, Link2, Plus, Puzzle, RotateCw, Save, ShieldCheck, Trash2 } from "lucide-react";
 import { ErrorCard } from "../components/ErrorCard";
 import { Hint } from "../components/Hint";
 import { useI18n } from "../i18n";
@@ -23,6 +23,7 @@ interface SettingsViewProps {
   onCreateWebhookPlugin: (name: string, url: string) => Promise<void>;
   onDeletePlugin: (id: string) => Promise<void>;
   onCheckUpdates: () => Promise<void>;
+  onOpenPermissions: () => void;
 }
 
 export function SettingsView({
@@ -41,6 +42,7 @@ export function SettingsView({
   onCreateWebhookPlugin,
   onDeletePlugin,
   onCheckUpdates,
+  onOpenPermissions,
 }: SettingsViewProps) {
   const { t } = useI18n();
   const [draft, setDraft] = useState<AppSettings>(settings);
@@ -122,6 +124,15 @@ export function SettingsView({
           <p className="page-subtitle">{t.settings.subtitle}</p>
         </div>
         <div className="header-actions">
+          <button
+            type="button"
+            className="btn"
+            onClick={onOpenPermissions}
+            title={t.permissions.title}
+          >
+            <ShieldCheck size={15} />
+            {t.permissions.button}
+          </button>
           <button
             type="button"
             className="btn"

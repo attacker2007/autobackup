@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeftRight, BarChart3, Cloud, Download, Settings, ShieldCheck, X } from "lucide-react";
 import { api } from "./api";
+import { PermissionsModal } from "./components/PermissionsModal";
 import { I18nProvider, useI18n } from "./i18n";
 import type { Locale } from "./i18n/locales";
 import type {
@@ -76,7 +77,23 @@ function AppShell({
   const [liveStats, setLiveStats] = useState<LiveStats>(DEFAULT_LIVE_STATS);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [dismissedUpdate, setDismissedUpdate] = useState(false);
+  const [permissionsOpen, setPermissionsOpen] = useState<boolean>(() => {
+    try {
+      return !localStorage.getItem("ab3_perms_seen");
+    } catch {
+      return false;
+    }
+  });
   const [loading, setLoading] = useState(false);
+
+  const closePermissions = () => {
+    setPermissionsOpen(false);
+    try {
+      localStorage.setItem("ab3_perms_seen", "1");
+    } catch {
+      // Ignore storage errors
+    }
+  };
   const [toast, setToast] = useState<string | null>(null);
 
   const enabledPlugins = useMemo(
@@ -356,9 +373,12 @@ function AppShell({
             onCreateWebhookPlugin={handleCreateWebhookPlugin}
             onDeletePlugin={handleDeletePlugin}
             onCheckUpdates={() => checkUpdates(false)}
+            onOpenPermissions={() => setPermissionsOpen(true)}
           />
         )}
       </main>
+
+      <PermissionsModal open={permissionsOpen} onClose={closePermissions} />
 
       {/* Mobile Bottom Navigation (Android / Small Viewports) */}
       <nav className="mobile-nav">

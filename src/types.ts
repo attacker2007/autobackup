@@ -182,6 +182,7 @@ export interface PkceOAuthInput {
   clientId?: string;
   clientSecret?: string;
   brokerUrl?: string;
+  hostname?: string;
 }
 
 export interface CatalogPlugin {

@@ -170,6 +170,18 @@ pub async fn run_pkce_oauth(input: &PkceOAuthInput) -> Result<String, String> {
         .build()
         .map_err(|e| e.to_string())?;
 
+    let token_url = if provider == "pcloud"
+        && input
+            .hostname
+            .as_deref()
+            .unwrap_or("")
+            .contains("eapi.pcloud.com")
+    {
+        "https://eapi.pcloud.com/oauth2_token"
+    } else {
+        endpoints.token_url
+    };
+
     let token_json: Value = if let Some(broker_base) = broker {
         let base = broker_base.trim_end_matches('/');
         let resp = client
@@ -177,7 +189,8 @@ pub async fn run_pkce_oauth(input: &PkceOAuthInput) -> Result<String, String> {
             .json(&json!({
                 "code": code,
                 "redirect_uri": redirect_uri,
-                "code_verifier": verifier
+                "code_verifier": verifier,
+                "hostname": input.hostname
             }))
             .send()
             .await
@@ -202,7 +215,7 @@ pub async fn run_pkce_oauth(input: &PkceOAuthInput) -> Result<String, String> {
             form.push(("client_secret", secret.to_string()));
         }
         let resp = client
-            .post(endpoints.token_url)
+            .post(token_url)
             .form(&form)
             .send()
             .await

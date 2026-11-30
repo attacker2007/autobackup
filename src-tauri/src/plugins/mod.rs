@@ -93,6 +93,13 @@ impl PluginHost {
                 &["on_remote_added"],
             ),
             (
+                "cloud-config-sync",
+                "Encrypted Multi-Device Config Sync",
+                "Push and pull your encrypted services list across Windows, macOS, and Android using any cloud you already connected.",
+                "Connectivity",
+                &["on_remote_added"],
+            ),
+            (
                 "webhook-alerts",
                 "Webhook Alerts (Discord / Slack / ntfy)",
                 "Send real-time HTTP notifications when background jobs complete or fail.",
