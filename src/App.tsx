@@ -1,17 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
-import { ArrowLeftRight, BarChart3, Cloud, Settings, ShieldCheck } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ArrowLeftRight, BarChart3, Cloud, Download, Settings, ShieldCheck, X } from "lucide-react";
 import { api } from "./api";
 import { I18nProvider, useI18n } from "./i18n";
 import type { Locale } from "./i18n/locales";
 import type {
   AnalyticsSummary,
   AppSettings,
+  CatalogPlugin,
   DaemonStatus,
   LiveStats,
   PluginManifest,
   ServiceRemote,
   TransferJob,
   TransferRun,
+  UpdateInfo,
 } from "./types";
 import { formatSpeed } from "./utils/format";
 import { TransfersView } from "./views/TransfersView";
@@ -69,14 +71,22 @@ function AppShell({
   const [runs, setRuns] = useState<TransferRun[]>([]);
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatus | null>(null);
   const [plugins, setPlugins] = useState<PluginManifest[]>([]);
+  const [catalog, setCatalog] = useState<CatalogPlugin[]>([]);
   const [pluginsDir, setPluginsDir] = useState("");
   const [liveStats, setLiveStats] = useState<LiveStats>(DEFAULT_LIVE_STATS);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [dismissedUpdate, setDismissedUpdate] = useState(false);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
+  const enabledPlugins = useMemo(
+    () => new Set(plugins.filter((p) => p.enabled).map((p) => p.id)),
+    [plugins]
+  );
+
   const notify = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(null), 3200);
+    window.setTimeout(() => setToast(null), 3500);
   }, []);
 
   const refreshCore = useCallback(async () => {
@@ -108,18 +118,41 @@ function AppShell({
 
   const refreshPlugins = useCallback(async () => {
     try {
-      const [p, dir] = await Promise.all([api.listPlugins(), api.getPluginsDir()]);
+      const [p, c, dir] = await Promise.all([
+        api.listPlugins(),
+        api.listPluginCatalog(),
+        api.getPluginsDir(),
+      ]);
       setPlugins(p);
+      setCatalog(c);
       setPluginsDir(dir);
     } catch {
       // Ignore
     }
   }, []);
 
+  const checkUpdates = useCallback(
+    async (silent = false) => {
+      try {
+        const info = await api.checkForUpdates();
+        setUpdateInfo(info);
+        if (info.hasUpdate) {
+          setDismissedUpdate(false);
+        } else if (!silent) {
+          notify(`${t.settings.upToDate} (v${info.currentVersion})`);
+        }
+      } catch {
+        // Offline or rate-limited
+      }
+    },
+    [notify, t.settings.upToDate]
+  );
+
   useEffect(() => {
     refreshCore();
     refreshAnalytics();
     refreshPlugins();
+    checkUpdates(true);
     api.getLiveStats().then(setLiveStats).catch(() => {});
 
     let unlisten: (() => void) | undefined;
@@ -135,7 +168,7 @@ function AppShell({
     return () => {
       unlisten?.();
     };
-  }, [refreshCore, refreshAnalytics, refreshPlugins]);
+  }, [refreshCore, refreshAnalytics, refreshPlugins, checkUpdates]);
 
   useEffect(() => {
     if (tab === "analytics") {
@@ -156,6 +189,23 @@ function AppShell({
 
   const handleTogglePlugin = async (id: string, enabled: boolean) => {
     await api.togglePlugin(id, enabled);
+    await refreshPlugins();
+  };
+
+  const handleInstallCatalogPlugin = async (id: string) => {
+    await api.installCatalogPlugin(id);
+    await refreshPlugins();
+  };
+
+  const handleInstallPluginFromUrl = async (url: string) => {
+    await api.installPluginFromUrl(url);
+    await refreshPlugins();
+  };
+
+  const handleInstallPluginFromFile = async () => {
+    const file = await api.pickPluginJson();
+    if (!file) return;
+    await api.installPluginFromFile(file);
     await refreshPlugins();
   };
 
@@ -198,6 +248,7 @@ function AppShell({
               key={id}
               className={`nav-btn ${tab === id ? "active" : ""}`}
               onClick={() => setTab(id)}
+              title={label}
             >
               <Icon size={17} />
               <span>{label}</span>
@@ -228,12 +279,45 @@ function AppShell({
 
       {/* Main Content */}
       <main className="main-content">
+        {updateInfo?.hasUpdate && !dismissedUpdate && (
+          <div className="update-banner">
+            <div>
+              <strong>
+                {t.settings.updateAvailable}: v{updateInfo.latestVersion}
+              </strong>{" "}
+              <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+                — {t.settings.updateSafeNote}
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <a
+                className="btn btn-primary btn-sm"
+                href={updateInfo.downloadUrl ?? updateInfo.releaseUrl}
+                target="_blank"
+                rel="noreferrer"
+                style={{ textDecoration: "none" }}
+              >
+                <Download size={14} />
+                {t.settings.updateDownload}
+              </a>
+              <button
+                className="icon-btn"
+                onClick={() => setDismissedUpdate(true)}
+                title={t.common.close}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {tab === "transfers" && (
           <TransfersView
             jobs={jobs}
             services={services}
             liveStats={liveStats}
             loading={loading}
+            enabledPlugins={enabledPlugins}
             onRefresh={refreshCore}
             onNotify={notify}
           />
@@ -242,6 +326,7 @@ function AppShell({
           <ServicesView
             services={services}
             loading={loading}
+            enabledPlugins={enabledPlugins}
             onRefresh={refreshCore}
             onNotify={notify}
           />
@@ -259,12 +344,18 @@ function AppShell({
             settings={settings}
             daemonStatus={daemonStatus}
             plugins={plugins}
+            catalog={catalog}
             pluginsDir={pluginsDir}
+            enabledPlugins={enabledPlugins}
             onSaveSettings={handleSaveSettings}
             onRestartDaemon={handleRestartDaemon}
             onTogglePlugin={handleTogglePlugin}
+            onInstallCatalogPlugin={handleInstallCatalogPlugin}
+            onInstallPluginFromUrl={handleInstallPluginFromUrl}
+            onInstallPluginFromFile={handleInstallPluginFromFile}
             onCreateWebhookPlugin={handleCreateWebhookPlugin}
             onDeletePlugin={handleDeletePlugin}
+            onCheckUpdates={() => checkUpdates(false)}
           />
         )}
       </main>
@@ -276,6 +367,7 @@ function AppShell({
             key={id}
             className={`mobile-nav-btn ${tab === id ? "active" : ""}`}
             onClick={() => setTab(id)}
+            title={label}
           >
             <Icon size={19} />
             <span>{label}</span>

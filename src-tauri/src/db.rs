@@ -17,6 +17,11 @@ impl Database {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create db dir: {e}"))?;
         }
+        // Safety snapshot before opening/migrating so app updates never lose user data
+        if db_path.is_file() {
+            let bak_path = db_path.with_extension("db.bak");
+            let _ = std::fs::copy(db_path, &bak_path);
+        }
         let conn = Connection::open(db_path).map_err(|e| format!("Failed to open SQLite: {e}"))?;
 
         // Low-resource, high-throughput SQLite tuning

@@ -13,6 +13,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { ErrorCard } from "../components/ErrorCard";
+import { Hint } from "../components/Hint";
 import { useI18n } from "../i18n";
 import type {
   CreateJobInput,
@@ -29,6 +31,7 @@ interface TransfersViewProps {
   services: ServiceRemote[];
   liveStats: LiveStats;
   loading: boolean;
+  enabledPlugins: Set<string>;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
@@ -61,6 +64,7 @@ export function TransfersView({
   services,
   liveStats,
   loading,
+  enabledPlugins,
   onRefresh,
   onNotify,
 }: TransfersViewProps) {
@@ -70,11 +74,15 @@ export function TransfersView({
   const [form, setForm] = useState<CreateJobInput>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
   const [previewResult, setPreviewResult] = useState<{
     jobName: string;
     data: DryRunResult;
   } | null>(null);
+
+  const hasDryRun = enabledPlugins.has("dry-run-preview");
+  const hasIntegrity = enabledPlugins.has("integrity-verifier");
 
   const openCreate = () => {
     setEditingId(null);
@@ -138,11 +146,12 @@ export function TransfersView({
 
   const handleRun = async (id: string) => {
     setBusyJobId(id);
+    setPageError(null);
     try {
       await api.runJobNow(id);
       await onRefresh();
     } catch (err) {
-      onNotify(`${t.common.error}: ${String(err)}`);
+      setPageError(String(err));
     } finally {
       setBusyJobId(null);
     }
@@ -150,11 +159,12 @@ export function TransfersView({
 
   const handleStop = async (id: string) => {
     setBusyJobId(id);
+    setPageError(null);
     try {
       await api.stopJobNow(id);
       await onRefresh();
     } catch (err) {
-      onNotify(`${t.common.error}: ${String(err)}`);
+      setPageError(String(err));
     } finally {
       setBusyJobId(null);
     }
@@ -229,15 +239,26 @@ export function TransfersView({
           <p className="page-subtitle">{t.transfers.subtitle}</p>
         </div>
         <div className="header-actions">
-          <button className="btn" onClick={onRefresh} disabled={loading}>
+          <button
+            className="btn"
+            onClick={onRefresh}
+            disabled={loading}
+            title={t.tooltips.refresh}
+          >
             <RefreshCw size={15} />
           </button>
-          <button className="btn btn-primary" onClick={openCreate}>
+          <button
+            className="btn btn-primary"
+            onClick={openCreate}
+            title={t.tooltips.newJob}
+          >
             <Plus size={15} />
             {t.transfers.newJob}
           </button>
         </div>
       </div>
+
+      <ErrorCard error={pageError} onDismiss={() => setPageError(null)} />
 
       {/* Live Engine KPI Bar */}
       <div className="kpi-grid">
@@ -406,6 +427,7 @@ export function TransfersView({
                         className="btn btn-danger btn-sm"
                         onClick={() => handleStop(job.id)}
                         disabled={busyJobId === job.id}
+                        title={t.tooltips.stopJob}
                       >
                         <Pause size={14} />
                         {t.transfers.stop}
@@ -415,6 +437,7 @@ export function TransfersView({
                         className="btn btn-primary btn-sm"
                         onClick={() => handleRun(job.id)}
                         disabled={busyJobId === job.id}
+                        title={t.tooltips.runJob}
                       >
                         <Play size={14} />
                         {t.transfers.runNow}
@@ -423,31 +446,36 @@ export function TransfersView({
                     <button
                       className="btn btn-sm"
                       onClick={() => handleToggle(job)}
-                      title={t.transfers.enabled}
+                      title={t.tooltips.toggleJob}
                     >
                       {job.enabled ? "ON" : "OFF"}
                     </button>
-                    <button
-                      className="icon-btn"
-                      onClick={() => handlePreview(job)}
-                      disabled={busyJobId === job.id || isRunning}
-                      title={t.transfers.preview}
-                      aria-label={t.transfers.preview}
-                    >
-                      <Eye size={14} />
-                    </button>
-                    <button
-                      className="icon-btn"
-                      onClick={() => handleVerify(job)}
-                      disabled={busyJobId === job.id || isRunning}
-                      title={t.transfers.verify}
-                      aria-label={t.transfers.verify}
-                    >
-                      <ShieldCheck size={14} />
-                    </button>
+                    {hasDryRun && (
+                      <button
+                        className="icon-btn"
+                        onClick={() => handlePreview(job)}
+                        disabled={busyJobId === job.id || isRunning}
+                        title={t.tooltips.previewJob}
+                        aria-label={t.transfers.preview}
+                      >
+                        <Eye size={14} />
+                      </button>
+                    )}
+                    {hasIntegrity && (
+                      <button
+                        className="icon-btn"
+                        onClick={() => handleVerify(job)}
+                        disabled={busyJobId === job.id || isRunning}
+                        title={t.tooltips.verifyJob}
+                        aria-label={t.transfers.verify}
+                      >
+                        <ShieldCheck size={14} />
+                      </button>
+                    )}
                     <button
                       className="icon-btn"
                       onClick={() => openEdit(job)}
+                      title={t.tooltips.editJob}
                       aria-label={t.transfers.edit}
                     >
                       <Pencil size={14} />
@@ -455,6 +483,7 @@ export function TransfersView({
                     <button
                       className="icon-btn"
                       onClick={() => handleDelete(job.id)}
+                      title={t.tooltips.deleteJob}
                       aria-label={t.transfers.delete}
                     >
                       <Trash2 size={14} />
@@ -480,7 +509,7 @@ export function TransfersView({
               </button>
             </div>
 
-            {error && <div className="alert-banner">{error}</div>}
+            <ErrorCard error={error} onDismiss={() => setError(null)} />
 
             <form onSubmit={handleSave}>
               <div className="form-grid">
@@ -575,7 +604,10 @@ export function TransfersView({
 
                 {/* Mode */}
                 <div className="field">
-                  <label>{t.analytics.colMode}</label>
+                  <label className="label-with-hint">
+                    <span>{t.analytics.colMode}</span>
+                    <Hint text={t.hints.mode} />
+                  </label>
                   <select
                     className="select"
                     value={form.mode}
@@ -591,7 +623,10 @@ export function TransfersView({
 
                 {/* Schedule */}
                 <div className="field">
-                  <label>{t.transfers.schedule}</label>
+                  <label className="label-with-hint">
+                    <span>{t.transfers.schedule}</span>
+                    <Hint text={t.hints.schedule} />
+                  </label>
                   <select
                     className="select"
                     value={
@@ -615,7 +650,10 @@ export function TransfersView({
                 </div>
 
                 <div className="field">
-                  <label>{t.transfers.threads}</label>
+                  <label className="label-with-hint">
+                    <span>{t.transfers.threads}</span>
+                    <Hint text={t.hints.threads} />
+                  </label>
                   <input
                     className="input"
                     type="number"
@@ -629,7 +667,10 @@ export function TransfersView({
                 </div>
 
                 <div className="field">
-                  <label>{t.transfers.bwLimit}</label>
+                  <label className="label-with-hint">
+                    <span>{t.transfers.bwLimit}</span>
+                    <Hint text={t.hints.bwLimit} />
+                  </label>
                   <input
                     className="input"
                     placeholder="e.g. 50M"
@@ -639,7 +680,10 @@ export function TransfersView({
                 </div>
 
                 <div className="field full">
-                  <label>{t.transfers.backupDir}</label>
+                  <label className="label-with-hint">
+                    <span>{t.transfers.backupDir}</span>
+                    <Hint text={t.hints.backupDir} />
+                  </label>
                   <input
                     className="input"
                     placeholder={t.transfers.backupDirPlaceholder}

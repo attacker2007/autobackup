@@ -14,6 +14,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { ErrorCard } from "../components/ErrorCard";
+import { Hint } from "../components/Hint";
 import { useI18n } from "../i18n";
 import type { CreateCryptInput, PairingExport, ServiceRemote } from "../types";
 import { formatBytes, formatTimestamp } from "../utils/format";
@@ -21,6 +23,7 @@ import { formatBytes, formatTimestamp } from "../utils/format";
 interface ServicesViewProps {
   services: ServiceRemote[];
   loading: boolean;
+  enabledPlugins: Set<string>;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
@@ -81,10 +84,13 @@ const PROVIDERS: ProviderPreset[] = [
 export function ServicesView({
   services,
   loading,
+  enabledPlugins,
   onRefresh,
   onNotify,
 }: ServicesViewProps) {
   const { t, locale } = useI18n();
+  const hasVaultPlugin = enabledPlugins.has("crypt-vault");
+  const hasPairingPlugin = enabledPlugins.has("qr-device-pairing");
   const [modalOpen, setModalOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
@@ -276,22 +282,26 @@ export function ServicesView({
             className="btn"
             onClick={handleRefreshAll}
             disabled={refreshingAll || loading}
+            title={t.tooltips.refreshAllSessions}
           >
             <RefreshCw size={15} />
             {t.services.refreshAll}
           </button>
-          <button
-            className="btn"
-            onClick={() => {
-              setError(null);
-              setPairExport(null);
-              setPairOpen(true);
-            }}
-          >
-            <QrCode size={15} />
-            {t.services.pairDevices}
-          </button>
-          {services.length > 0 && (
+          {hasPairingPlugin && (
+            <button
+              className="btn"
+              onClick={() => {
+                setError(null);
+                setPairExport(null);
+                setPairOpen(true);
+              }}
+              title={t.tooltips.pairDevices}
+            >
+              <QrCode size={15} />
+              {t.services.pairDevices}
+            </button>
+          )}
+          {hasVaultPlugin && services.length > 0 && (
             <button
               className="btn"
               onClick={() => {
@@ -302,12 +312,17 @@ export function ServicesView({
                 }));
                 setVaultOpen(true);
               }}
+              title={t.tooltips.addVault}
             >
               <Lock size={15} />
               {t.services.addVault}
             </button>
           )}
-          <button className="btn" onClick={handleImport}>
+          <button
+            className="btn"
+            onClick={handleImport}
+            title={t.tooltips.importConfig}
+          >
             <Upload size={15} />
             {t.services.importConfig}
           </button>
@@ -317,6 +332,7 @@ export function ServicesView({
               setError(null);
               setModalOpen(true);
             }}
+            title={t.tooltips.addService}
           >
             <Plus size={15} />
             {t.services.addService}
@@ -330,22 +346,25 @@ export function ServicesView({
           <h3>{t.services.emptyTitle}</h3>
           <p>{t.services.emptyDesc}</p>
           <div style={{ display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap", justifyContent: "center" }}>
-            <button className="btn" onClick={handleImport}>
+            <button className="btn" onClick={handleImport} title={t.tooltips.importConfig}>
               <Upload size={15} />
               {t.services.importConfig}
             </button>
-            <button
-              className="btn"
-              onClick={() => {
-                setPairTab("import");
-                setError(null);
-                setPairOpen(true);
-              }}
-            >
-              <QrCode size={15} />
-              {t.services.pairDevices}
-            </button>
-            <button className="btn btn-primary" onClick={() => setModalOpen(true)}>
+            {hasPairingPlugin && (
+              <button
+                className="btn"
+                onClick={() => {
+                  setPairTab("import");
+                  setError(null);
+                  setPairOpen(true);
+                }}
+                title={t.tooltips.pairDevices}
+              >
+                <QrCode size={15} />
+                {t.services.pairDevices}
+              </button>
+            )}
+            <button className="btn btn-primary" onClick={() => setModalOpen(true)} title={t.tooltips.addService}>
               <Plus size={15} />
               {t.services.addService}
             </button>
@@ -393,6 +412,7 @@ export function ServicesView({
                       className="btn btn-sm"
                       onClick={() => handleCheck(svc.name)}
                       disabled={checkingName === svc.name}
+                      title={t.tooltips.testSession}
                     >
                       <RefreshCw size={13} />
                       {t.services.testSession}
@@ -400,6 +420,7 @@ export function ServicesView({
                     <button
                       className="icon-btn"
                       onClick={() => handleDelete(svc.name)}
+                      title={t.tooltips.removeService}
                       aria-label={t.services.remove}
                     >
                       <Trash2 size={14} />
@@ -456,7 +477,7 @@ export function ServicesView({
               </button>
             </div>
 
-            {error && <div className="alert-banner">{error}</div>}
+            <ErrorCard error={error} onDismiss={() => setError(null)} />
 
             <form onSubmit={handleSave}>
               <div className="form-grid">
@@ -493,7 +514,10 @@ export function ServicesView({
                 {selectedProvider.auth === "oauth" && (
                   <>
                     <div className="field">
-                      <label>{t.services.customClientId}</label>
+                      <label className="label-with-hint">
+                        <span>{t.services.customClientId}</span>
+                        <Hint text={t.hints.customClientId} />
+                      </label>
                       <input
                         className="input"
                         value={params.client_id ?? ""}
@@ -709,7 +733,7 @@ export function ServicesView({
                 <X size={16} />
               </button>
             </div>
-            {error && <div className="alert-banner">{error}</div>}
+            <ErrorCard error={error} onDismiss={() => setError(null)} />
             <form onSubmit={handleCreateVault}>
               <div className="form-grid">
                 <div className="field">
@@ -751,7 +775,10 @@ export function ServicesView({
                   />
                 </div>
                 <div className="field">
-                  <label>{t.services.vaultFilenameEnc}</label>
+                  <label className="label-with-hint">
+                    <span>{t.services.vaultFilenameEnc}</span>
+                    <Hint text={t.hints.filenameEnc} />
+                  </label>
                   <select
                     className="select"
                     value={vaultForm.filenameEncryption}
@@ -836,7 +863,7 @@ export function ServicesView({
               </button>
             </div>
 
-            {error && <div className="alert-banner">{error}</div>}
+            <ErrorCard error={error} onDismiss={() => setError(null)} />
 
             {pairTab === "export" ? (
               <form onSubmit={handleGeneratePairing} className="stack">

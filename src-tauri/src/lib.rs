@@ -112,14 +112,14 @@ pub fn run() {
                     }
                 }
 
-                // 1. Background Scheduler Loop (15s tick)
+                // 1. Background Scheduler Loop (5s tick for precise scheduled runs)
                 let sched_loop = Arc::clone(&scheduler_bg);
                 let daemon_watch = Arc::clone(&daemon_bg);
                 tokio::spawn(async move {
                     loop {
                         let _ = daemon_watch.ensure_running().await;
                         sched_loop.tick_scheduled_jobs().await;
-                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
                     }
                 });
 
@@ -267,6 +267,11 @@ pub fn run() {
             commands::get_plugins_dir,
             commands::create_webhook_plugin,
             commands::delete_plugin,
+            commands::list_plugin_catalog,
+            commands::install_catalog_plugin,
+            commands::install_plugin_from_url,
+            commands::install_plugin_from_file,
+            commands::check_for_updates,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running AutoBackup");

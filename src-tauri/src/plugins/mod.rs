@@ -1,4 +1,4 @@
-use crate::models::PluginManifest;
+use crate::models::{CatalogPlugin, PluginManifest};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -59,6 +59,133 @@ impl PluginHost {
 
     pub async fn list(&self) -> Vec<PluginManifest> {
         self.manifests.read().await.clone()
+    }
+
+    pub async fn catalog(&self) -> Vec<CatalogPlugin> {
+        let installed = self.manifests.read().await;
+        let defs: &[(&str, &str, &str, &str, &[&str])] = &[
+            (
+                "crypt-vault",
+                "Zero-Knowledge Encrypted Vaults",
+                "Encrypt files and filenames client-side using rclone crypt before uploading to any cloud.",
+                "Security",
+                &["on_remote_added"],
+            ),
+            (
+                "dry-run-preview",
+                "Dry-Run Change Preview",
+                "Simulate any copy, sync, or move job before running it so you can see planned changes safely.",
+                "Safety",
+                &["on_job_start"],
+            ),
+            (
+                "integrity-verifier",
+                "Checksum Integrity Verifier",
+                "Verify remote files against source checksums (rclone check) to detect missing or corrupted files.",
+                "Safety",
+                &["on_job_complete"],
+            ),
+            (
+                "qr-device-pairing",
+                "Encrypted QR Device Pairing",
+                "Export connected services as a PIN-encrypted QR code to link Android & Desktop in seconds.",
+                "Connectivity",
+                &["on_remote_added"],
+            ),
+            (
+                "webhook-alerts",
+                "Webhook Alerts (Discord / Slack / ntfy)",
+                "Send real-time HTTP notifications when background jobs complete or fail.",
+                "Automation",
+                &["on_job_complete", "on_job_error"],
+            ),
+        ];
+
+        defs.iter()
+            .map(|(id, name, desc, cat, hooks)| {
+                let existing = installed.iter().find(|p| p.id == *id);
+                CatalogPlugin {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    version: "1.0.0".into(),
+                    description: (*desc).into(),
+                    category: (*cat).into(),
+                    hooks: hooks.iter().map(|h| (*h).into()).collect(),
+                    installed: existing.is_some(),
+                    enabled: existing.map(|p| p.enabled).unwrap_or(false),
+                }
+            })
+            .collect()
+    }
+
+    pub async fn install_catalog_plugin(&self, plugin_id: &str) -> Result<PluginManifest, String> {
+        let cat = self.catalog().await;
+        let item = cat
+            .into_iter()
+            .find(|c| c.id == plugin_id)
+            .ok_or_else(|| format!("Unknown catalog plugin: {plugin_id}"))?;
+
+        let manifest = PluginManifest {
+            id: item.id.clone(),
+            name: item.name,
+            version: item.version,
+            description: item.description,
+            author: Some("AutoBackup Official".into()),
+            hooks: item.hooks,
+            enabled: true,
+            entry: None,
+            webhook_url: None,
+        };
+        self.save_manifest(&manifest)?;
+        self.reload().await?;
+        Ok(manifest)
+    }
+
+    pub async fn install_from_url(&self, url: &str) -> Result<PluginManifest, String> {
+        let clean = url.trim();
+        if !clean.starts_with("https://") && !clean.starts_with("http://") {
+            return Err("Plugin URL must start with https:// or http://".into());
+        }
+        let resp = self
+            .http
+            .get(clean)
+            .send()
+            .await
+            .map_err(|e| format!("Could not download plugin manifest: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Plugin URL returned HTTP {}", resp.status()));
+        }
+        let manifest: PluginManifest = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid plugin.json format: {e}"))?;
+        if manifest.id.trim().is_empty() || manifest.name.trim().is_empty() {
+            return Err("Plugin manifest is missing required 'id' or 'name' fields".into());
+        }
+        self.save_manifest(&manifest)?;
+        self.reload().await?;
+        Ok(manifest)
+    }
+
+    pub async fn install_from_file(&self, path: &Path) -> Result<PluginManifest, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("Could not read plugin file: {e}"))?;
+        let manifest: PluginManifest =
+            serde_json::from_str(&raw).map_err(|e| format!("Invalid plugin JSON: {e}"))?;
+        if manifest.id.trim().is_empty() || manifest.name.trim().is_empty() {
+            return Err("Plugin manifest is missing required 'id' or 'name' fields".into());
+        }
+        self.save_manifest(&manifest)?;
+        self.reload().await?;
+        Ok(manifest)
+    }
+
+    fn save_manifest(&self, manifest: &PluginManifest) -> Result<(), String> {
+        let dir = self.plugins_dir.join(&manifest.id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create plugin dir: {e}"))?;
+        let json = serde_json::to_string_pretty(manifest).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("plugin.json"), json)
+            .map_err(|e| format!("Failed to save plugin manifest: {e}"))
     }
 
     pub async fn create_webhook_plugin(

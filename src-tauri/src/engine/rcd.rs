@@ -244,21 +244,25 @@ impl RcloneDaemon {
     // ── Remotes / Services ────────────────────────────────────────────────────
 
     pub async fn list_remotes(&self) -> Result<Vec<(String, String)>, String> {
-        self.ensure_running().await?;
-        let dump = self.rpc("config/dump", json!({})).await?;
-        let mut remotes = Vec::new();
-        if let Some(obj) = dump.as_object() {
-            for (name, cfg) in obj {
-                let ptype = cfg
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                remotes.push((name.clone(), ptype));
+        if self.ensure_running().await.is_ok() {
+            if let Ok(dump) = self.rpc("config/dump", json!({})).await {
+                let mut remotes = Vec::new();
+                if let Some(obj) = dump.as_object() {
+                    for (name, cfg) in obj {
+                        let ptype = cfg
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        remotes.push((name.clone(), ptype));
+                    }
+                }
+                remotes.sort_by(|a, b| a.0.cmp(&b.0));
+                return Ok(remotes);
             }
         }
-        remotes.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(remotes)
+        // Fallback: parse rclone.conf directly so services remain visible even if daemon is offline
+        Ok(parse_remotes_from_ini(&self.config_path))
     }
 
     pub async fn create_remote(
@@ -267,25 +271,37 @@ impl RcloneDaemon {
         provider_type: &str,
         parameters: HashMap<String, String>,
     ) -> Result<(), String> {
-        self.ensure_running().await?;
-        self.rpc(
-            "config/create",
-            json!({
-                "name": name.trim(),
-                "type": provider_type.trim(),
-                "parameters": parameters,
-                "opt": { "nonInteractive": true }
-            }),
-        )
-        .await?;
-        Ok(())
+        let clean_name = name.trim();
+        let clean_type = provider_type.trim();
+        if self.ensure_running().await.is_ok() {
+            if self
+                .rpc(
+                    "config/create",
+                    json!({
+                        "name": clean_name,
+                        "type": clean_type,
+                        "parameters": parameters,
+                        "opt": { "nonInteractive": true }
+                    }),
+                )
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        // Fallback: write directly to rclone.conf so adding a service works reliably on Android & desktop
+        write_remote_to_ini(&self.config_path, clean_name, clean_type, &parameters)
     }
 
     pub async fn delete_remote(&self, name: &str) -> Result<(), String> {
-        self.ensure_running().await?;
-        self.rpc("config/delete", json!({ "name": name.trim() }))
-            .await?;
-        Ok(())
+        let clean_name = name.trim();
+        if self.ensure_running().await.is_ok() {
+            if self.rpc("config/delete", json!({ "name": clean_name })).await.is_ok() {
+                return Ok(());
+            }
+        }
+        delete_remote_from_ini(&self.config_path, clean_name)
     }
 
     pub async fn about_remote(&self, name: &str) -> Result<(Option<u64>, Option<u64>), String> {
@@ -689,6 +705,79 @@ fn extract_section_names(ini: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_remotes_from_ini(path: &Path) -> Vec<(String, String)> {
+    let content = std::fs::read_to_string(path).unwrap_or_default();
+    let mut remotes = Vec::new();
+    let mut current: Option<String> = None;
+    let mut current_type = "unknown".to_string();
+
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            if let Some(name) = current.take() {
+                remotes.push((name, current_type));
+            }
+            current = Some(t[1..t.len() - 1].trim().to_string());
+            current_type = "unknown".to_string();
+        } else if let Some((k, v)) = t.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("type") {
+                current_type = v.trim().to_string();
+            }
+        }
+    }
+    if let Some(name) = current {
+        remotes.push((name, current_type));
+    }
+    remotes.sort_by(|a, b| a.0.cmp(&b.0));
+    remotes
+}
+
+fn write_remote_to_ini(
+    path: &Path,
+    name: &str,
+    provider_type: &str,
+    params: &HashMap<String, String>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut out = remove_ini_section(&existing, name);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("\n[{name}]\ntype = {provider_type}\n"));
+    for (k, v) in params {
+        if !v.trim().is_empty() {
+            out.push_str(&format!("{} = {}\n", k.trim(), v.trim()));
+        }
+    }
+    std::fs::write(path, out).map_err(|e| format!("Failed to write rclone.conf: {e}"))
+}
+
+fn delete_remote_from_ini(path: &Path, name: &str) -> Result<(), String> {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let updated = remove_ini_section(&existing, name);
+    std::fs::write(path, updated).map_err(|e| format!("Failed to update rclone.conf: {e}"))
+}
+
+fn remove_ini_section(ini: &str, target: &str) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in ini.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            let sec = t[1..t.len() - 1].trim();
+            skipping = sec == target;
+        }
+        if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn resolve_rclone_binary(resource_dir: Option<&Path>) -> PathBuf {
     let exe_names: &[&str] = if cfg!(target_os = "windows") {
         &["rclone-x86_64-pc-windows-msvc.exe", "rclone.exe"]
@@ -699,12 +788,31 @@ fn resolve_rclone_binary(resource_dir: Option<&Path>) -> PathBuf {
             "rclone",
         ]
     } else if cfg!(target_os = "android") {
-        &["rclone-aarch64-linux-android", "librclone.so", "rclone"]
+        &["librclone.so", "rclone-aarch64-linux-android", "rclone"]
     } else {
         &["rclone-x86_64-unknown-linux-gnu", "rclone"]
     };
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
+
+    // On Android 10+, SELinux only permits executing binaries unpacked into nativeLibraryDir (jniLibs)
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+            for line in maps.lines() {
+                if let Some(idx) = line.find('/') {
+                    let lib_path = line[idx..].trim();
+                    if lib_path.ends_with("libautobackup_lib.so") {
+                        if let Some(dir) = Path::new(lib_path).parent() {
+                            search_dirs.push(dir.to_path_buf());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(res) = resource_dir {
         search_dirs.push(res.join("binaries"));
         search_dirs.push(res.to_path_buf());

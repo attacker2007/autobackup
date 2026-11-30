@@ -1,0 +1,93 @@
+export interface ErrorGuidance {
+  title: string;
+  steps: string[];
+  raw: string;
+}
+
+/**
+ * Converts raw Rust / Rclone / Network / Android error strings into plain-language
+ * context with concrete step-by-step recovery guidance.
+ */
+export function diagnoseError(err: unknown): ErrorGuidance {
+  const raw = String(err ?? "Unknown error");
+  const lower = raw.toLowerCase();
+
+  if (lower.includes("rclone") && (lower.includes("not found") || lower.includes("failed to spawn") || lower.includes("not initialized") || lower.includes("daemon"))) {
+    return {
+      title: "Background sync engine is not running",
+      steps: [
+        "Open Settings → Engine and click 'Restart Engine'.",
+        "If running from source, run 'npm run download-rclone' to fetch the platform binary.",
+        "On Android, reinstall the latest signed APK from GitHub Releases so librclone.so is unpacked.",
+      ],
+      raw,
+    };
+  }
+
+  if (lower.includes("oauth") || lower.includes("token") || lower.includes("401") || lower.includes("invalid_grant") || lower.includes("unauthorized") || lower.includes("mobile intent")) {
+    return {
+      title: "Cloud authentication needs attention",
+      steps: [
+        "For OAuth clouds (Google Drive, OneDrive, Dropbox) on Android/tablets, install the 'QR Device Pairing' plugin to link from Desktop in 1 scan, OR paste a token generated via 'rclone authorize'.",
+        "Alternatively, use a Zero-OAuth service (Cloudflare R2, Backblaze B2, WebDAV, SFTP) which needs no browser sign-in.",
+        "If an existing session expired, open Services and click 'Verify Session' or reconnect the service.",
+      ],
+      raw,
+    };
+  }
+
+  if (lower.includes("permission denied") || lower.includes("access is denied") || lower.includes("eacces")) {
+    return {
+      title: "Folder or file permission denied",
+      steps: [
+        "Verify the selected folder exists and your user account has read/write access.",
+        "On Android, grant AutoBackup 'All Files Access' in Android Settings → Apps → AutoBackup → Permissions.",
+        "On macOS, grant Full Disk Access if syncing protected folders like Desktop or Documents.",
+      ],
+      raw,
+    };
+  }
+
+  if (lower.includes("no such host") || lower.includes("network") || lower.includes("timeout") || lower.includes("connection refused")) {
+    return {
+      title: "Network or server unreachable",
+      steps: [
+        "Check your internet connection and verify any VPN or firewall is not blocking the cloud endpoint.",
+        "Double-check the Server URL / Endpoint URL in the service configuration.",
+        "Retry once your connection is stable — AutoBackup will resume partial transfers automatically.",
+      ],
+      raw,
+    };
+  }
+
+  if (lower.includes("pin") || lower.includes("corrupted pairing") || lower.includes("ab3:")) {
+    return {
+      title: "Could not decrypt pairing code",
+      steps: [
+        "Confirm the pairing code starts with 'AB3:' and was copied completely.",
+        "Re-enter the exact PIN used when generating the QR/code on the source device.",
+      ],
+      raw,
+    };
+  }
+
+  if (lower.includes("max concurrent")) {
+    return {
+      title: "Concurrent job limit reached",
+      steps: [
+        "Wait for a running transfer to finish, or stop an active job.",
+        "You can raise 'Max Concurrent Jobs' in Settings → Speed & Resource Limits.",
+      ],
+      raw,
+    };
+  }
+
+  return {
+    title: "Operation could not be completed",
+    steps: [
+      "Review the technical details below and verify your paths, service name, and credentials.",
+      "If the issue persists, click 'Restart Engine' in Settings and retry.",
+    ],
+    raw,
+  };
+}

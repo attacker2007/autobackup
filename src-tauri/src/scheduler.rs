@@ -2,7 +2,7 @@ use crate::db::Database;
 use crate::engine::rcd::RcloneDaemon;
 use crate::models::{TransferJob, TransferRun};
 use crate::plugins::PluginHost;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use cron::Schedule;
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -333,7 +333,8 @@ impl JobScheduler {
 }
 
 /// Normalizes 5-field standard cron (min hour dom mon dow) into 6-field (sec min hour dom mon dow)
-/// expected by the `cron` crate, and returns the next UTC RFC3339 timestamp.
+/// expected by the `cron` crate, and evaluates in the device's LOCAL timezone so "Daily (02:00)"
+/// runs at 02:00 local time rather than 02:00 UTC.
 pub fn compute_next_run(expr: &str) -> Option<String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
@@ -345,7 +346,7 @@ pub fn compute_next_run(expr: &str) -> Option<String> {
     };
     let schedule = Schedule::from_str(&normalized).ok()?;
     schedule
-        .upcoming(Utc)
+        .upcoming(Local)
         .next()
         .map(|dt| dt.to_rfc3339())
 }

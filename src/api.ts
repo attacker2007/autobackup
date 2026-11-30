@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AnalyticsSummary,
   AppSettings,
+  CatalogPlugin,
   CreateCryptInput,
   CreateJobInput,
   CreateRemoteInput,
@@ -18,6 +19,7 @@ import type {
   SessionHealth,
   TransferJob,
   TransferRun,
+  UpdateInfo,
 } from "./types";
 
 export const api = {
@@ -75,6 +77,14 @@ export const api = {
   createWebhookPlugin: (name: string, webhookUrl: string, hooks: string[]) =>
     invoke<PluginManifest>("create_webhook_plugin", { name, webhookUrl, hooks }),
   deletePlugin: (id: string) => invoke<void>("delete_plugin", { id }),
+  listPluginCatalog: () => invoke<CatalogPlugin[]>("list_plugin_catalog"),
+  installCatalogPlugin: (id: string) =>
+    invoke<PluginManifest>("install_catalog_plugin", { id }),
+  installPluginFromUrl: (url: string) =>
+    invoke<PluginManifest>("install_plugin_from_url", { url }),
+  installPluginFromFile: (path: string) =>
+    invoke<PluginManifest>("install_plugin_from_file", { path }),
+  checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
 
   // Native File/Folder Picker
   pickFolder: async (): Promise<string | null> => {
@@ -85,6 +95,13 @@ export const api = {
     const res = await open({
       multiple: false,
       filters: [{ name: "Rclone Config", extensions: ["conf", "ini", "txt"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+  pickPluginJson: async (): Promise<string | null> => {
+    const res = await open({
+      multiple: false,
+      filters: [{ name: "Plugin Manifest", extensions: ["json"] }],
     });
     return typeof res === "string" ? res : null;
   },

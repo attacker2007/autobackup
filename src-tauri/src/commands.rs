@@ -4,9 +4,10 @@ use crate::engine::pairing::{export_pairing_bundle, import_pairing_bundle};
 use crate::engine::rcd::RcloneDaemon;
 use crate::engine::session::SessionManager;
 use crate::models::{
-    AnalyticsSummary, AppSettings, CreateCryptInput, CreateJobInput, CreateRemoteInput,
-    DaemonStatus, DryRunResult, IntegrityResult, LiveStats, PairingExport, PkceOAuthInput,
-    PluginManifest, ServiceRemote, SessionHealth, TransferJob, TransferRun,
+    AnalyticsSummary, AppSettings, CatalogPlugin, CreateCryptInput, CreateJobInput,
+    CreateRemoteInput, DaemonStatus, DryRunResult, IntegrityResult, LiveStats, PairingExport,
+    PkceOAuthInput, PluginManifest, ServiceRemote, SessionHealth, TransferJob, TransferRun,
+    UpdateInfo,
 };
 use crate::plugins::PluginHost;
 use crate::scheduler::{compute_next_run, JobScheduler};
@@ -343,4 +344,127 @@ pub async fn create_webhook_plugin(
 #[tauri::command]
 pub async fn delete_plugin(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.plugins.delete_plugin(&id).await
+}
+
+#[tauri::command]
+pub async fn list_plugin_catalog(state: State<'_, AppState>) -> Result<Vec<CatalogPlugin>, String> {
+    Ok(state.plugins.catalog().await)
+}
+
+#[tauri::command]
+pub async fn install_catalog_plugin(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<PluginManifest, String> {
+    state.plugins.install_catalog_plugin(&id).await
+}
+
+#[tauri::command]
+pub async fn install_plugin_from_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<PluginManifest, String> {
+    state.plugins.install_from_url(&url).await
+}
+
+#[tauri::command]
+pub async fn install_plugin_from_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<PluginManifest, String> {
+    state.plugins.install_from_file(&PathBuf::from(path)).await
+}
+
+// ── Non-Destructive Update Checker ────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateInfo, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::builder()
+        .user_agent("AutoBackup-Updater/3.0")
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get("https://api.github.com/repos/attacker2007/autobackup/releases/latest")
+        .send()
+        .await
+        .map_err(|e| format!("Could not check for updates: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Ok(UpdateInfo {
+            has_update: false,
+            current_version: current.clone(),
+            latest_version: current,
+            release_url: "https://github.com/attacker2007/autobackup/releases".into(),
+            download_url: None,
+            release_notes: String::new(),
+        });
+    }
+
+    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let tag = body
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&current);
+    let latest = tag.trim_start_matches('v').to_string();
+    let release_url = body
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/attacker2007/autobackup/releases")
+        .to_string();
+    let release_notes = body
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let wanted_ext = if cfg!(target_os = "windows") {
+        ".exe"
+    } else if cfg!(target_os = "macos") {
+        ".dmg"
+    } else if cfg!(target_os = "android") {
+        ".apk"
+    } else {
+        ""
+    };
+
+    let download_url = body
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|a| {
+                let name = a.get("name").and_then(|v| v.as_str())?;
+                if !wanted_ext.is_empty() && name.ends_with(wanted_ext) {
+                    a.get("browser_download_url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+
+    Ok(UpdateInfo {
+        has_update: is_newer_semver(&latest, &current),
+        current_version: current,
+        latest_version: latest,
+        release_url,
+        download_url,
+        release_notes,
+    })
+}
+
+fn is_newer_semver(latest: &str, current: &str) -> bool {
+    let parse = |s: &str| -> (u32, u32, u32) {
+        let core = s.split('-').next().unwrap_or(s);
+        let mut parts = core.split('.').filter_map(|p| p.parse::<u32>().ok());
+        (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        )
+    };
+    parse(latest) > parse(current)
 }

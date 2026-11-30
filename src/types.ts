@@ -184,6 +184,26 @@ export interface PkceOAuthInput {
   brokerUrl?: string;
 }
 
+export interface CatalogPlugin {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  category: string;
+  hooks: string[];
+  installed: boolean;
+  enabled: boolean;
+}
+
+export interface UpdateInfo {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseUrl: string;
+  downloadUrl: string | null;
+  releaseNotes: string;
+}
+
 export interface DaemonStatus {
   online: boolean;
   rcloneVersion: string | null;
