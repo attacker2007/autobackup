@@ -108,11 +108,9 @@ jobs:
           cp src-tauri/binaries/rclone-aarch64-linux-android src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/librclone.so
           chmod 755 src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/librclone.so
 
-          # Ensure Android extracts native libraries to nativeLibraryDir so librclone.so can execute
-          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
-          if ! grep -q 'extractNativeLibs' "$MANIFEST"; then
-            sed -i 's/<application/<application android:extractNativeLibs="true"/' "$MANIFEST"
-          fi
+          # Use AGP's official useLegacyPackaging=true so librclone.so is extracted to nativeLibraryDir
+          GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
+          printf '\nandroid.packaging.jniLibs.useLegacyPackaging = true\n' >> "$GRADLE_FILE"
 
           npm run tauri:android:build -- --apk --target aarch64
 

@@ -4,6 +4,8 @@ pub mod engine;
 pub mod models;
 pub mod plugins;
 pub mod scheduler;
+#[cfg(test)]
+mod tests;
 
 use crate::commands::AppState;
 use crate::db::Database;

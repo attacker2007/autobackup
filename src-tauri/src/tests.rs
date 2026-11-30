@@ -1,0 +1,140 @@
+#[cfg(test)]
+mod tests {
+    use crate::db::Database;
+    use crate::engine::pairing::{export_pairing_bundle, import_pairing_bundle};
+    use crate::models::{CreateJobInput, TransferMode, TransferRun};
+    use crate::plugins::PluginHost;
+    use crate::scheduler::compute_next_run;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("autobackup_test_{prefix}_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn db_crud_backup_and_analytics() {
+        let dir = temp_dir("db");
+        let db_path = dir.join("autobackup_v3.db");
+        let db = Database::open(&db_path).expect("DB should open");
+
+        let job = db
+            .create_job(
+                CreateJobInput {
+                    name: "Photos Sync".into(),
+                    source_remote: "local".into(),
+                    source_path: "/tmp/photos".into(),
+                    dest_remote: "pcloud".into(),
+                    dest_path: "Photos".into(),
+                    mode: TransferMode::Sync,
+                    schedule_cron: "0 2 * * *".into(),
+                    enabled: true,
+                    transfers: Some(8),
+                    checkers: Some(16),
+                    bw_limit: Some("25M".into()),
+                    backup_dir: Some("_versions".into()),
+                },
+                compute_next_run("0 2 * * *"),
+            )
+            .expect("Job should be created");
+
+        assert_eq!(job.backup_dir, "_versions");
+        assert!(job.next_run_at.is_some());
+        assert_eq!(db.list_jobs().unwrap().len(), 1);
+
+        let run = TransferRun {
+            id: Uuid::new_v4().to_string(),
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            mode: "sync".into(),
+            source_label: "/tmp/photos".into(),
+            dest_label: "pcloud:Photos".into(),
+            status: "success".into(),
+            bytes_transferred: 1024 * 1024 * 50,
+            files_transferred: 42,
+            avg_speed_bps: 10_000_000.0,
+            peak_speed_bps: 18_000_000.0,
+            duration_ms: 5200,
+            error_message: None,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: Some(chrono::Utc::now().to_rfc3339()),
+        };
+        db.insert_run(&run).unwrap();
+
+        let stats = db.get_analytics(14).unwrap();
+        assert_eq!(stats.total_runs, 1);
+        assert_eq!(stats.total_files_all_time, 42);
+        assert!((stats.success_rate - 100.0).abs() < 0.01);
+
+        // Re-opening should create a .db.bak safety snapshot
+        drop(db);
+        let _db2 = Database::open(&db_path).expect("DB should re-open cleanly");
+        assert!(db_path.with_extension("db.bak").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_cron_schedule_computes_future_time() {
+        let next = compute_next_run("0 2 * * *");
+        assert!(next.is_some());
+        let dt = chrono::DateTime::parse_from_rfc3339(&next.unwrap()).unwrap();
+        assert!(dt.with_timezone(&chrono::Utc) > chrono::Utc::now());
+        assert!(compute_next_run("").is_none());
+    }
+
+    #[test]
+    fn encrypted_pairing_roundtrip_and_wrong_pin_rejected() {
+        let dir = temp_dir("pair");
+        let src_conf = dir.join("src_rclone.conf");
+        let dst_conf = dir.join("dst_rclone.conf");
+
+        std::fs::write(
+            &src_conf,
+            "[pcloud_eu]\ntype = pcloud\nhostname = eapi.pcloud.com\ntoken = {\"access_token\":\"abc\"}\n",
+        )
+        .unwrap();
+
+        let bundle = export_pairing_bundle(&src_conf, "9876", None).expect("Export should succeed");
+        assert!(bundle.payload.starts_with("AB3:"));
+        assert_eq!(bundle.remote_count, 1);
+        assert!(bundle.qr_svg.contains("<svg"));
+
+        // Wrong PIN must fail
+        assert!(import_pairing_bundle(&dst_conf, &bundle.payload, "0000").is_err());
+
+        // Correct PIN must import cleanly
+        let count = import_pairing_bundle(&dst_conf, &bundle.payload, "9876")
+            .expect("Import with correct PIN should succeed");
+        assert_eq!(count, 1);
+        let imported = std::fs::read_to_string(&dst_conf).unwrap();
+        assert!(imported.contains("[pcloud_eu]"));
+        assert!(imported.contains("eapi.pcloud.com"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standalone_plugin_store_install_toggle_delete() {
+        let dir = temp_dir("plugins");
+        let host = PluginHost::new(&dir);
+
+        let catalog = host.catalog().await;
+        assert!(catalog.iter().any(|p| p.id == "cloud-config-sync"));
+        assert!(catalog.iter().all(|p| !p.installed));
+
+        let installed = host.install_catalog_plugin("cloud-config-sync").await.unwrap();
+        assert!(installed.enabled);
+        assert_eq!(host.list().await.len(), 1);
+
+        let disabled = host.set_enabled("cloud-config-sync", false).await.unwrap();
+        assert!(!disabled.enabled);
+
+        host.delete_plugin("cloud-config-sync").await.unwrap();
+        assert_eq!(host.list().await.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
