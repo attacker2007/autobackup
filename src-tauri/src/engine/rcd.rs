@@ -1,4 +1,7 @@
-use crate::models::{ActiveTransferItem, DaemonStatus, LiveStats, TransferJob};
+use crate::models::{
+    ActiveTransferItem, CreateCryptInput, DaemonStatus, DryRunResult, IntegrityResult, LiveStats,
+    TransferJob,
+};
 use base64::Engine as _;
 use rand::Rng;
 use reqwest::Client;
@@ -401,6 +404,18 @@ impl RcloneDaemon {
         if !job.bw_limit.trim().is_empty() {
             config_override["BwLimit"] = json!(job.bw_limit.trim());
         }
+        if !job.backup_dir.trim().is_empty() {
+            let stamp = chrono::Utc::now().format("%Y-%m-%d_%H%M").to_string();
+            let bdir = job.backup_dir.trim().trim_end_matches('/');
+            let full_backup_dir = if job.dest_remote.trim().is_empty()
+                || job.dest_remote.eq_ignore_ascii_case("local")
+            {
+                format!("{bdir}/{stamp}")
+            } else {
+                format!("{}:{}/{stamp}", job.dest_remote.trim(), bdir.trim_start_matches('/'))
+            };
+            config_override["BackupDir"] = json!(full_backup_dir);
+        }
 
         let payload = json!({
             "srcFs": job.source_fs(),
@@ -414,6 +429,162 @@ impl RcloneDaemon {
         res.get("jobid")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| "rclone did not return a jobid".into())
+    }
+
+    /// Previews what a copy/sync/move job will transfer or delete without modifying any files.
+    pub async fn dry_run_job(&self, job: &TransferJob) -> Result<DryRunResult, String> {
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg(job.mode.as_str())
+            .arg(job.source_fs())
+            .arg(job.dest_fs())
+            .arg("--config")
+            .arg(&self.config_path)
+            .arg("--dry-run")
+            .arg("--fast-list")
+            .arg("--use-mmap")
+            .arg("--log-level")
+            .arg("NOTICE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("Failed to run dry-run preview: {e}"))?;
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut notices = Vec::new();
+        let mut files_to_transfer = 0u64;
+
+        for line in stderr.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("Skipped ") || trimmed.contains("NOTICE:") {
+                if trimmed.contains("Skipped copy")
+                    || trimmed.contains("Skipped move")
+                    || trimmed.contains("Skipped delete")
+                    || trimmed.contains("Skipped update")
+                {
+                    files_to_transfer += 1;
+                }
+                if notices.len() < 40 {
+                    notices.push(trimmed.to_string());
+                }
+            }
+        }
+
+        Ok(DryRunResult {
+            files_to_transfer,
+            bytes_to_transfer: 0,
+            notices,
+        })
+    }
+
+    /// Verifies remote integrity against source using `rclone check --one-way`.
+    pub async fn verify_job_integrity(&self, job: &TransferJob) -> Result<IntegrityResult, String> {
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg("check")
+            .arg(job.source_fs())
+            .arg(job.dest_fs())
+            .arg("--config")
+            .arg(&self.config_path)
+            .arg("--one-way")
+            .arg("--fast-list")
+            .arg("--use-mmap")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("Failed to run integrity check: {e}"))?;
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let ok = output.status.success();
+        let mut differences = 0u64;
+        let mut checked_files = 0u64;
+        let mut summary = if ok {
+            "All files verified cleanly.".to_string()
+        } else {
+            "Differences or missing files detected.".to_string()
+        };
+
+        for line in stderr.lines() {
+            if let Some(idx) = line.find("differences found") {
+                let prefix = line[..idx].trim();
+                if let Some(num) = prefix.split_whitespace().last().and_then(|s| s.parse().ok()) {
+                    differences = num;
+                }
+                summary = line.trim().to_string();
+            }
+            if let Some(idx) = line.find("matching files") {
+                let prefix = line[..idx].trim();
+                if let Some(num) = prefix.split_whitespace().last().and_then(|s| s.parse().ok()) {
+                    checked_files = num;
+                }
+            }
+        }
+
+        Ok(IntegrityResult {
+            ok,
+            differences,
+            checked_files,
+            summary,
+        })
+    }
+
+    /// Creates a zero-knowledge `rclone crypt` remote wrapping an existing service.
+    pub async fn create_crypt_vault(&self, input: &CreateCryptInput) -> Result<(), String> {
+        self.ensure_running().await?;
+        let obscured_pass = self.obscure_secret(&input.password).await?;
+        let mut params = HashMap::new();
+        let remote_target = format!(
+            "{}:{}",
+            input.base_remote.trim().trim_end_matches(':'),
+            input.base_path.trim().trim_start_matches('/')
+        );
+        params.insert("remote".to_string(), remote_target);
+        params.insert("password".to_string(), obscured_pass);
+        if let Some(salt) = input.salt.as_deref().filter(|s| !s.trim().is_empty()) {
+            let obscured_salt = self.obscure_secret(salt).await?;
+            params.insert("password2".to_string(), obscured_salt);
+        }
+        let fname_enc = match input.filename_encryption.as_str() {
+            "obfuscate" | "off" => input.filename_encryption.as_str(),
+            _ => "standard",
+        };
+        params.insert("filename_encryption".to_string(), fname_enc.to_string());
+        params.insert("directory_name_encryption".to_string(), "true".to_string());
+
+        self.create_remote(&input.name, "crypt", params).await
+    }
+
+    async fn obscure_secret(&self, plain: &str) -> Result<String, String> {
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg("obscure")
+            .arg(plain)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("Failed to obscure secret: {e}"))?;
+        if !output.status.success() {
+            return Err("rclone obscure failed".into());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
     pub async fn job_status(&self, rcd_job_id: u64) -> Result<Value, String> {

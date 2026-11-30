@@ -53,6 +53,8 @@ pub struct TransferJob {
     pub transfers: u32,
     pub checkers: u32,
     pub bw_limit: String,
+    /// Optional versioned backup directory (e.g. "_versions") to keep deleted/overwritten files safe
+    pub backup_dir: String,
     pub last_run_at: Option<String>,
     pub next_run_at: Option<String>,
     pub last_status: String,
@@ -93,6 +95,7 @@ pub struct CreateJobInput {
     pub transfers: Option<u32>,
     pub checkers: Option<u32>,
     pub bw_limit: Option<String>,
+    pub backup_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +228,8 @@ pub struct AppSettings {
     pub global_bw_limit: String,
     pub session_keepalive_mins: u32,
     pub notifications_enabled: bool,
+    pub oauth_broker_url: String,
+    pub pause_on_metered: bool,
 }
 
 impl Default for AppSettings {
@@ -240,6 +245,8 @@ impl Default for AppSettings {
             global_bw_limit: String::new(),
             session_keepalive_mins: 30,
             notifications_enabled: true,
+            oauth_broker_url: String::new(),
+            pause_on_metered: false,
         }
     }
 }
@@ -255,6 +262,53 @@ pub struct PluginManifest {
     pub hooks: Vec<String>,
     pub enabled: bool,
     pub entry: Option<String>,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DryRunResult {
+    pub files_to_transfer: u64,
+    pub bytes_to_transfer: u64,
+    pub notices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntegrityResult {
+    pub ok: bool,
+    pub differences: u64,
+    pub checked_files: u64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingExport {
+    pub payload: String,
+    pub qr_svg: String,
+    pub remote_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCryptInput {
+    pub name: String,
+    pub base_remote: String,
+    pub base_path: String,
+    pub password: String,
+    pub salt: Option<String>,
+    pub filename_encryption: String, // "standard" | "obfuscate" | "off"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PkceOAuthInput {
+    pub provider_type: String,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub broker_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

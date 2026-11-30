@@ -1,8 +1,11 @@
 use crate::db::Database;
+use crate::engine::oauth::run_pkce_oauth;
+use crate::engine::pairing::{export_pairing_bundle, import_pairing_bundle};
 use crate::engine::rcd::RcloneDaemon;
 use crate::engine::session::SessionManager;
 use crate::models::{
-    AnalyticsSummary, AppSettings, CreateJobInput, CreateRemoteInput, DaemonStatus, LiveStats,
+    AnalyticsSummary, AppSettings, CreateCryptInput, CreateJobInput, CreateRemoteInput,
+    DaemonStatus, DryRunResult, IntegrityResult, LiveStats, PairingExport, PkceOAuthInput,
     PluginManifest, ServiceRemote, SessionHealth, TransferJob, TransferRun,
 };
 use crate::plugins::PluginHost;
@@ -119,6 +122,27 @@ pub async fn stop_job_now(state: State<'_, AppState>, id: String) -> Result<(), 
     state.scheduler.stop_job(&id).await
 }
 
+#[tauri::command]
+pub async fn preview_job(state: State<'_, AppState>, id: String) -> Result<DryRunResult, String> {
+    let job = state
+        .db
+        .get_job(&id)?
+        .ok_or_else(|| format!("Job not found: {id}"))?;
+    state.daemon.dry_run_job(&job).await
+}
+
+#[tauri::command]
+pub async fn verify_job_integrity(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<IntegrityResult, String> {
+    let job = state
+        .db
+        .get_job(&id)?
+        .ok_or_else(|| format!("Job not found: {id}"))?;
+    state.daemon.verify_job_integrity(&job).await
+}
+
 // ── Cloud Services & Long-Lasting Sessions ────────────────────────────────────
 
 #[tauri::command]
@@ -174,6 +198,67 @@ pub async fn authorize_service_oauth(
     provider_type: String,
 ) -> Result<String, String> {
     state.daemon.authorize_oauth(&provider_type).await
+}
+
+#[tauri::command]
+pub async fn authorize_service_pkce(
+    state: State<'_, AppState>,
+    mut input: PkceOAuthInput,
+) -> Result<String, String> {
+    if input
+        .broker_url
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        if let Ok(settings) = state.db.get_settings() {
+            if !settings.oauth_broker_url.trim().is_empty() {
+                input.broker_url = Some(settings.oauth_broker_url);
+            }
+        }
+    }
+
+    match run_pkce_oauth(&input).await {
+        Ok(token) => Ok(token),
+        Err(e) if e == "NO_CLIENT_OR_BROKER" => {
+            state.daemon.authorize_oauth(&input.provider_type).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command]
+pub async fn create_crypt_vault(
+    state: State<'_, AppState>,
+    input: CreateCryptInput,
+) -> Result<(), String> {
+    if input.name.trim().is_empty() || input.password.len() < 6 {
+        return Err("Vault name and a password of at least 6 characters are required".into());
+    }
+    state.daemon.create_crypt_vault(&input).await?;
+    let _ = state.sessions.check_remote(&input.name).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn export_pairing(
+    state: State<'_, AppState>,
+    pin: String,
+    remotes: Option<Vec<String>>,
+) -> Result<PairingExport, String> {
+    export_pairing_bundle(state.daemon.config_path(), &pin, remotes)
+}
+
+#[tauri::command]
+pub async fn import_pairing(
+    state: State<'_, AppState>,
+    payload: String,
+    pin: String,
+) -> Result<usize, String> {
+    let count = import_pairing_bundle(state.daemon.config_path(), &payload, &pin)?;
+    state.sessions.refresh_all_sessions().await;
+    Ok(count)
 }
 
 #[tauri::command]
@@ -240,4 +325,22 @@ pub async fn toggle_plugin(
 #[tauri::command]
 pub async fn get_plugins_dir(state: State<'_, AppState>) -> Result<String, String> {
     Ok(state.plugins.plugins_dir().to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn create_webhook_plugin(
+    state: State<'_, AppState>,
+    name: String,
+    webhook_url: String,
+    hooks: Vec<String>,
+) -> Result<PluginManifest, String> {
+    state
+        .plugins
+        .create_webhook_plugin(&name, &webhook_url, hooks)
+        .await
+}
+
+#[tauri::command]
+pub async fn delete_plugin(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.plugins.delete_plugin(&id).await
 }

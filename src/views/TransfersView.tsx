@@ -1,12 +1,14 @@
 import React, { useState } from "react";
 import {
   ArrowRight,
+  Eye,
   FolderOpen,
   Pause,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Trash2,
   X,
 } from "lucide-react";
@@ -14,6 +16,7 @@ import { api } from "../api";
 import { useI18n } from "../i18n";
 import type {
   CreateJobInput,
+  DryRunResult,
   LiveStats,
   ServiceRemote,
   TransferJob,
@@ -50,6 +53,7 @@ const EMPTY_FORM: CreateJobInput = {
   transfers: 8,
   checkers: 16,
   bwLimit: "",
+  backupDir: "",
 };
 
 export function TransfersView({
@@ -67,6 +71,10 @@ export function TransfersView({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
+  const [previewResult, setPreviewResult] = useState<{
+    jobName: string;
+    data: DryRunResult;
+  } | null>(null);
 
   const openCreate = () => {
     setEditingId(null);
@@ -92,6 +100,7 @@ export function TransfersView({
       transfers: job.transfers,
       checkers: job.checkers,
       bwLimit: job.bwLimit,
+      backupDir: job.backupDir,
     });
     setError(null);
     setModalOpen(true);
@@ -167,6 +176,34 @@ export function TransfersView({
       await onRefresh();
     } catch (err) {
       onNotify(`${t.common.error}: ${String(err)}`);
+    }
+  };
+
+  const handlePreview = async (job: TransferJob) => {
+    setBusyJobId(job.id);
+    try {
+      const data = await api.previewJob(job.id);
+      setPreviewResult({ jobName: job.name, data });
+    } catch (err) {
+      onNotify(`${t.common.error}: ${String(err)}`);
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
+  const handleVerify = async (job: TransferJob) => {
+    setBusyJobId(job.id);
+    try {
+      const res = await api.verifyJobIntegrity(job.id);
+      onNotify(
+        res.ok
+          ? `${t.transfers.verifyOk} (${res.checkedFiles})`
+          : `${t.transfers.verifyDiff}: ${res.differences}`
+      );
+    } catch (err) {
+      onNotify(`${t.common.error}: ${String(err)}`);
+    } finally {
+      setBusyJobId(null);
     }
   };
 
@@ -392,6 +429,24 @@ export function TransfersView({
                     </button>
                     <button
                       className="icon-btn"
+                      onClick={() => handlePreview(job)}
+                      disabled={busyJobId === job.id || isRunning}
+                      title={t.transfers.preview}
+                      aria-label={t.transfers.preview}
+                    >
+                      <Eye size={14} />
+                    </button>
+                    <button
+                      className="icon-btn"
+                      onClick={() => handleVerify(job)}
+                      disabled={busyJobId === job.id || isRunning}
+                      title={t.transfers.verify}
+                      aria-label={t.transfers.verify}
+                    >
+                      <ShieldCheck size={14} />
+                    </button>
+                    <button
+                      className="icon-btn"
                       onClick={() => openEdit(job)}
                       aria-label={t.transfers.edit}
                     >
@@ -584,6 +639,16 @@ export function TransfersView({
                 </div>
 
                 <div className="field full">
+                  <label>{t.transfers.backupDir}</label>
+                  <input
+                    className="input"
+                    placeholder={t.transfers.backupDirPlaceholder}
+                    value={form.backupDir ?? ""}
+                    onChange={(e) => setForm({ ...form, backupDir: e.target.value })}
+                  />
+                </div>
+
+                <div className="field full">
                   <label className="checkbox-row">
                     <input
                       type="checkbox"
@@ -608,6 +673,58 @@ export function TransfersView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* Dry-Run Preview Modal */}
+      {previewResult && (
+        <div className="modal-backdrop" onClick={() => setPreviewResult(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title">
+                {t.transfers.previewTitle}: {previewResult.jobName}
+              </h2>
+              <button className="icon-btn" onClick={() => setPreviewResult(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ marginBottom: 12 }}>
+              <span className="badge badge-accent">
+                {t.transfers.previewFiles}: {previewResult.data.filesToTransfer}
+              </span>
+            </div>
+            {previewResult.data.notices.length === 0 ? (
+              <p style={{ color: "var(--text-muted)", fontSize: 13 }}>
+                {t.transfers.previewEmpty}
+              </p>
+            ) : (
+              <div
+                style={{
+                  maxHeight: 280,
+                  overflowY: "auto",
+                  background: "var(--bg-app)",
+                  border: "1px solid var(--border-color)",
+                  borderRadius: "var(--radius-sm)",
+                  padding: 10,
+                  fontFamily: "monospace",
+                  fontSize: 11.5,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}
+              >
+                {previewResult.data.notices.map((line, i) => (
+                  <div key={i} style={{ wordBreak: "break-all" }}>
+                    {line}
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="modal-footer">
+              <button className="btn btn-primary" onClick={() => setPreviewResult(null)}>
+                {t.common.close}
+              </button>
+            </div>
           </div>
         </div>
       )}

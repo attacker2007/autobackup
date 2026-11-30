@@ -13,6 +13,7 @@ export interface TransferJob {
   transfers: number;
   checkers: number;
   bwLimit: string;
+  backupDir: string;
   lastRunAt: string | null;
   nextRunAt: string | null;
   lastStatus: string;
@@ -31,6 +32,7 @@ export interface CreateJobInput {
   transfers?: number;
   checkers?: number;
   bwLimit?: string;
+  backupDir?: string;
 }
 
 export interface SessionHealth {
@@ -131,6 +133,8 @@ export interface AppSettings {
   globalBwLimit: string;
   sessionKeepaliveMins: number;
   notificationsEnabled: boolean;
+  oauthBrokerUrl: string;
+  pauseOnMetered: boolean;
 }
 
 export interface PluginManifest {
@@ -142,6 +146,42 @@ export interface PluginManifest {
   hooks: string[];
   enabled: boolean;
   entry: string | null;
+  webhookUrl?: string | null;
+}
+
+export interface DryRunResult {
+  filesToTransfer: number;
+  bytesToTransfer: number;
+  notices: string[];
+}
+
+export interface IntegrityResult {
+  ok: boolean;
+  differences: number;
+  checkedFiles: number;
+  summary: string;
+}
+
+export interface PairingExport {
+  payload: string;
+  qrSvg: string;
+  remoteCount: number;
+}
+
+export interface CreateCryptInput {
+  name: string;
+  baseRemote: string;
+  basePath: string;
+  password: string;
+  salt?: string;
+  filenameEncryption: "standard" | "obfuscate" | "off";
+}
+
+export interface PkceOAuthInput {
+  providerType: string;
+  clientId?: string;
+  clientSecret?: string;
+  brokerUrl?: string;
 }
 
 export interface DaemonStatus {

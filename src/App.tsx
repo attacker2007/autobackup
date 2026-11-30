@@ -32,6 +32,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   globalBwLimit: "",
   sessionKeepaliveMins: 30,
   notificationsEnabled: true,
+  oauthBrokerUrl: "",
+  pauseOnMetered: false,
 };
 
 const DEFAULT_LIVE_STATS: LiveStats = {
@@ -157,6 +159,16 @@ function AppShell({
     await refreshPlugins();
   };
 
+  const handleCreateWebhookPlugin = async (name: string, url: string) => {
+    await api.createWebhookPlugin(name, url, ["on_job_complete", "on_job_error"]);
+    await refreshPlugins();
+  };
+
+  const handleDeletePlugin = async (id: string) => {
+    await api.deletePlugin(id);
+    await refreshPlugins();
+  };
+
   const navItems: Array<{ id: TabId; label: string; icon: typeof ArrowLeftRight }> = [
     { id: "transfers", label: t.nav.transfers, icon: ArrowLeftRight },
     { id: "services", label: t.nav.services, icon: Cloud },
@@ -251,6 +263,8 @@ function AppShell({
             onSaveSettings={handleSaveSettings}
             onRestartDaemon={handleRestartDaemon}
             onTogglePlugin={handleTogglePlugin}
+            onCreateWebhookPlugin={handleCreateWebhookPlugin}
+            onDeletePlugin={handleDeletePlugin}
           />
         )}
       </main>

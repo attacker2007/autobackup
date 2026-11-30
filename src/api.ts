@@ -4,10 +4,15 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AnalyticsSummary,
   AppSettings,
+  CreateCryptInput,
   CreateJobInput,
   CreateRemoteInput,
   DaemonStatus,
+  DryRunResult,
+  IntegrityResult,
   LiveStats,
+  PairingExport,
+  PkceOAuthInput,
   PluginManifest,
   ServiceRemote,
   SessionHealth,
@@ -32,6 +37,8 @@ export const api = {
   deleteJob: (id: string) => invoke<void>("delete_job", { id }),
   runJobNow: (id: string) => invoke<string>("run_job_now", { id }),
   stopJobNow: (id: string) => invoke<void>("stop_job_now", { id }),
+  previewJob: (id: string) => invoke<DryRunResult>("preview_job", { id }),
+  verifyJobIntegrity: (id: string) => invoke<IntegrityResult>("verify_job_integrity", { id }),
 
   // Services & Sessions
   listServices: () => invoke<ServiceRemote[]>("list_services"),
@@ -42,6 +49,14 @@ export const api = {
   refreshAllSessions: () => invoke<ServiceRemote[]>("refresh_all_sessions"),
   authorizeServiceOAuth: (providerType: string) =>
     invoke<string>("authorize_service_oauth", { providerType }),
+  authorizeServicePkce: (input: PkceOAuthInput) =>
+    invoke<string>("authorize_service_pkce", { input }),
+  createCryptVault: (input: CreateCryptInput) =>
+    invoke<void>("create_crypt_vault", { input }),
+  exportPairing: (pin: string, remotes?: string[]) =>
+    invoke<PairingExport>("export_pairing", { pin, remotes }),
+  importPairing: (payload: string, pin: string) =>
+    invoke<number>("import_pairing", { payload, pin }),
   importRcloneConfig: (path: string) => invoke<number>("import_rclone_config", { path }),
 
   // Analytics & History
@@ -57,6 +72,9 @@ export const api = {
   togglePlugin: (id: string, enabled: boolean) =>
     invoke<PluginManifest>("toggle_plugin", { id, enabled }),
   getPluginsDir: () => invoke<string>("get_plugins_dir"),
+  createWebhookPlugin: (name: string, webhookUrl: string, hooks: string[]) =>
+    invoke<PluginManifest>("create_webhook_plugin", { name, webhookUrl, hooks }),
+  deletePlugin: (id: string) => invoke<void>("delete_plugin", { id }),
 
   // Native File/Folder Picker
   pickFolder: async (): Promise<string | null> => {

@@ -2,8 +2,11 @@ import React, { useState } from "react";
 import {
   CheckCircle2,
   Cloud,
+  Copy,
   ExternalLink,
+  Lock,
   Plus,
+  QrCode,
   RefreshCw,
   ShieldAlert,
   Trash2,
@@ -12,7 +15,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import type { ServiceRemote } from "../types";
+import type { CreateCryptInput, PairingExport, ServiceRemote } from "../types";
 import { formatBytes, formatTimestamp } from "../utils/format";
 
 interface ServicesViewProps {
@@ -22,17 +25,58 @@ interface ServicesViewProps {
   onNotify: (msg: string) => void;
 }
 
-const PROVIDERS = [
-  { id: "drive", label: "Google Drive", auth: "oauth" },
-  { id: "onedrive", label: "Microsoft OneDrive", auth: "oauth" },
-  { id: "dropbox", label: "Dropbox", auth: "oauth" },
-  { id: "pcloud", label: "pCloud", auth: "oauth" },
-  { id: "box", label: "Box", auth: "oauth" },
-  { id: "s3", label: "Amazon S3 / R2 / MinIO", auth: "s3" },
-  { id: "webdav", label: "WebDAV / TeraBox", auth: "webdav" },
-  { id: "sftp", label: "SFTP / SSH", auth: "sftp" },
-  { id: "mega", label: "MEGA", auth: "userpass" },
-] as const;
+interface ProviderPreset {
+  id: string;
+  rcloneType: string;
+  label: string;
+  auth: "oauth" | "s3" | "webdav" | "sftp" | "userpass";
+  defaults?: Record<string, string>;
+}
+
+const PROVIDERS: ProviderPreset[] = [
+  { id: "drive", rcloneType: "drive", label: "Google Drive", auth: "oauth" },
+  { id: "onedrive", rcloneType: "onedrive", label: "Microsoft OneDrive", auth: "oauth" },
+  { id: "dropbox", rcloneType: "dropbox", label: "Dropbox", auth: "oauth" },
+  { id: "pcloud", rcloneType: "pcloud", label: "pCloud", auth: "oauth" },
+  { id: "box", rcloneType: "box", label: "Box", auth: "oauth" },
+  {
+    id: "r2",
+    rcloneType: "s3",
+    label: "Cloudflare R2 (Zero-OAuth S3)",
+    auth: "s3",
+    defaults: { provider: "Cloudflare", region: "auto", acl: "private" },
+  },
+  {
+    id: "b2s3",
+    rcloneType: "s3",
+    label: "Backblaze B2 (Zero-OAuth S3)",
+    auth: "s3",
+    defaults: { provider: "Other", region: "us-west-004" },
+  },
+  {
+    id: "s3",
+    rcloneType: "s3",
+    label: "Amazon S3 / MinIO / Wasabi",
+    auth: "s3",
+    defaults: { provider: "AWS", region: "us-east-1" },
+  },
+  {
+    id: "nextcloud",
+    rcloneType: "webdav",
+    label: "Nextcloud / ownCloud (WebDAV)",
+    auth: "webdav",
+    defaults: { vendor: "nextcloud" },
+  },
+  {
+    id: "webdav",
+    rcloneType: "webdav",
+    label: "WebDAV / Koofr / Synology / TeraBox",
+    auth: "webdav",
+    defaults: { vendor: "other" },
+  },
+  { id: "sftp", rcloneType: "sftp", label: "SFTP / SSH / Tailscale", auth: "sftp" },
+  { id: "mega", rcloneType: "mega", label: "MEGA", auth: "userpass" },
+];
 
 export function ServicesView({
   services,
@@ -42,8 +86,11 @@ export function ServicesView({
 }: ServicesViewProps) {
   const { t, locale } = useI18n();
   const [modalOpen, setModalOpen] = useState(false);
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [pairOpen, setPairOpen] = useState(false);
+
   const [name, setName] = useState("");
-  const [provider, setProvider] = useState<string>("drive");
+  const [providerId, setProviderId] = useState<string>("drive");
   const [params, setParams] = useState<Record<string, string>>({});
   const [authorizing, setAuthorizing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -51,13 +98,34 @@ export function ServicesView({
   const [checkingName, setCheckingName] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const selectedProvider = PROVIDERS.find((p) => p.id === provider) ?? PROVIDERS[0];
+  // Encrypted Crypt Vault state
+  const [vaultForm, setVaultForm] = useState<CreateCryptInput>({
+    name: "",
+    baseRemote: "",
+    basePath: "AutoBackupVault",
+    password: "",
+    salt: "",
+    filenameEncryption: "standard",
+  });
+
+  // QR Pairing state
+  const [pairTab, setPairTab] = useState<"export" | "import">("export");
+  const [pairPin, setPairPin] = useState("");
+  const [pairExport, setPairExport] = useState<PairingExport | null>(null);
+  const [pairImportCode, setPairImportCode] = useState("");
+
+  const selectedProvider =
+    PROVIDERS.find((p) => p.id === providerId) ?? PROVIDERS[0];
 
   const handleOAuth = async () => {
     setAuthorizing(true);
     setError(null);
     try {
-      const token = await api.authorizeServiceOAuth(provider);
+      const token = await api.authorizeServicePkce({
+        providerType: selectedProvider.rcloneType,
+        clientId: params.client_id || undefined,
+        clientSecret: params.client_secret || undefined,
+      });
       setParams((prev) => ({ ...prev, token }));
     } catch (err) {
       setError(String(err));
@@ -73,12 +141,67 @@ export function ServicesView({
     try {
       await api.createService({
         name: name.trim(),
-        providerType: provider,
-        parameters: params,
+        providerType: selectedProvider.rcloneType,
+        parameters: { ...(selectedProvider.defaults ?? {}), ...params },
       });
       setModalOpen(false);
       setName("");
       setParams({});
+      await onRefresh();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await api.createCryptVault(vaultForm);
+      setVaultOpen(false);
+      setVaultForm({
+        name: "",
+        baseRemote: services[0]?.name ?? "",
+        basePath: "AutoBackupVault",
+        password: "",
+        salt: "",
+        filenameEncryption: "standard",
+      });
+      await onRefresh();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleGeneratePairing = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await api.exportPairing(pairPin);
+      setPairExport(res);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleImportPairing = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      const count = await api.importPairing(pairImportCode, pairPin);
+      onNotify(`${t.services.importedCount}: ${count}`);
+      setPairOpen(false);
+      setPairImportCode("");
+      setPairPin("");
       await onRefresh();
     } catch (err) {
       setError(String(err));
@@ -157,6 +280,33 @@ export function ServicesView({
             <RefreshCw size={15} />
             {t.services.refreshAll}
           </button>
+          <button
+            className="btn"
+            onClick={() => {
+              setError(null);
+              setPairExport(null);
+              setPairOpen(true);
+            }}
+          >
+            <QrCode size={15} />
+            {t.services.pairDevices}
+          </button>
+          {services.length > 0 && (
+            <button
+              className="btn"
+              onClick={() => {
+                setError(null);
+                setVaultForm((prev) => ({
+                  ...prev,
+                  baseRemote: prev.baseRemote || services[0]?.name || "",
+                }));
+                setVaultOpen(true);
+              }}
+            >
+              <Lock size={15} />
+              {t.services.addVault}
+            </button>
+          )}
           <button className="btn" onClick={handleImport}>
             <Upload size={15} />
             {t.services.importConfig}
@@ -179,10 +329,21 @@ export function ServicesView({
           <Cloud size={32} />
           <h3>{t.services.emptyTitle}</h3>
           <p>{t.services.emptyDesc}</p>
-          <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+          <div style={{ display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap", justifyContent: "center" }}>
             <button className="btn" onClick={handleImport}>
               <Upload size={15} />
               {t.services.importConfig}
+            </button>
+            <button
+              className="btn"
+              onClick={() => {
+                setPairTab("import");
+                setError(null);
+                setPairOpen(true);
+              }}
+            >
+              <QrCode size={15} />
+              {t.services.pairDevices}
             </button>
             <button className="btn btn-primary" onClick={() => setModalOpen(true)}>
               <Plus size={15} />
@@ -211,7 +372,10 @@ export function ServicesView({
                   <div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <strong style={{ fontSize: 15 }}>{svc.name}</strong>
-                      <span className="badge">{svc.providerType}</span>
+                      <span className="badge">
+                        {svc.providerType === "crypt" ? <Lock size={11} /> : null}
+                        {svc.providerType}
+                      </span>
                     </div>
                     <div style={{ marginTop: 6 }}>
                       <span className={healthBadge(svc.health.status)}>
@@ -312,9 +476,9 @@ export function ServicesView({
                   <label>{t.services.provider}</label>
                   <select
                     className="select"
-                    value={provider}
+                    value={providerId}
                     onChange={(e) => {
-                      setProvider(e.target.value);
+                      setProviderId(e.target.value);
                       setParams({});
                     }}
                   >
@@ -328,6 +492,27 @@ export function ServicesView({
 
                 {selectedProvider.auth === "oauth" && (
                   <>
+                    <div className="field">
+                      <label>{t.services.customClientId}</label>
+                      <input
+                        className="input"
+                        value={params.client_id ?? ""}
+                        onChange={(e) =>
+                          setParams({ ...params, client_id: e.target.value })
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label>{t.services.customClientSecret}</label>
+                      <input
+                        className="input"
+                        type="password"
+                        value={params.client_secret ?? ""}
+                        onChange={(e) =>
+                          setParams({ ...params, client_secret: e.target.value })
+                        }
+                      />
+                    </div>
                     <div className="field full">
                       <button
                         type="button"
@@ -382,7 +567,7 @@ export function ServicesView({
                       <label>{t.services.endpoint}</label>
                       <input
                         className="input"
-                        placeholder="https://..."
+                        placeholder="https://<account>.r2.cloudflarestorage.com"
                         value={params.endpoint ?? ""}
                         onChange={(e) => setParams({ ...params, endpoint: e.target.value })}
                       />
@@ -391,8 +576,8 @@ export function ServicesView({
                       <label>{t.services.region}</label>
                       <input
                         className="input"
-                        placeholder="us-east-1"
-                        value={params.region ?? ""}
+                        placeholder={selectedProvider.defaults?.region ?? "auto"}
+                        value={params.region ?? selectedProvider.defaults?.region ?? ""}
                         onChange={(e) => setParams({ ...params, region: e.target.value })}
                       />
                     </div>
@@ -406,7 +591,7 @@ export function ServicesView({
                       <input
                         className="input"
                         required
-                        placeholder="https://..."
+                        placeholder="https://cloud.example.com/remote.php/dav/files/user/"
                         value={params.url ?? ""}
                         onChange={(e) => setParams({ ...params, url: e.target.value })}
                       />
@@ -510,6 +695,229 @@ export function ServicesView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Zero-Knowledge Encrypted Vault Modal */}
+      {vaultOpen && (
+        <div className="modal-backdrop" onClick={() => setVaultOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title">{t.services.vaultTitle}</h2>
+              <button className="icon-btn" onClick={() => setVaultOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            {error && <div className="alert-banner">{error}</div>}
+            <form onSubmit={handleCreateVault}>
+              <div className="form-grid">
+                <div className="field">
+                  <label>{t.services.serviceName}</label>
+                  <input
+                    className="input"
+                    required
+                    pattern="[A-Za-z0-9_-]+"
+                    placeholder="gdrive-vault"
+                    value={vaultForm.name}
+                    onChange={(e) => setVaultForm({ ...vaultForm, name: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>{t.services.vaultBaseRemote}</label>
+                  <select
+                    className="select"
+                    value={vaultForm.baseRemote}
+                    onChange={(e) =>
+                      setVaultForm({ ...vaultForm, baseRemote: e.target.value })
+                    }
+                  >
+                    {services.map((s) => (
+                      <option key={s.name} value={s.name}>
+                        {s.name} ({s.providerType})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>{t.services.vaultBasePath}</label>
+                  <input
+                    className="input"
+                    required
+                    value={vaultForm.basePath}
+                    onChange={(e) =>
+                      setVaultForm({ ...vaultForm, basePath: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>{t.services.vaultFilenameEnc}</label>
+                  <select
+                    className="select"
+                    value={vaultForm.filenameEncryption}
+                    onChange={(e) =>
+                      setVaultForm({
+                        ...vaultForm,
+                        filenameEncryption: e.target.value as CreateCryptInput["filenameEncryption"],
+                      })
+                    }
+                  >
+                    <option value="standard">standard</option>
+                    <option value="obfuscate">obfuscate</option>
+                    <option value="off">off</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>{t.services.vaultPassword}</label>
+                  <input
+                    className="input"
+                    type="password"
+                    required
+                    minLength={6}
+                    value={vaultForm.password}
+                    onChange={(e) =>
+                      setVaultForm({ ...vaultForm, password: e.target.value })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>{t.services.vaultSalt}</label>
+                  <input
+                    className="input"
+                    type="password"
+                    value={vaultForm.salt ?? ""}
+                    onChange={(e) => setVaultForm({ ...vaultForm, salt: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn" onClick={() => setVaultOpen(false)}>
+                  {t.services.cancel}
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={saving}>
+                  {saving ? t.common.loading : t.services.addVault}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Desktop <-> Android Encrypted QR Pairing Modal */}
+      {pairOpen && (
+        <div className="modal-backdrop" onClick={() => setPairOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title">{t.services.pairTitle}</h2>
+              <button className="icon-btn" onClick={() => setPairOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${pairTab === "export" ? "btn-primary" : ""}`}
+                onClick={() => {
+                  setPairTab("export");
+                  setError(null);
+                }}
+              >
+                {t.services.pairExportTab}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${pairTab === "import" ? "btn-primary" : ""}`}
+                onClick={() => {
+                  setPairTab("import");
+                  setError(null);
+                }}
+              >
+                {t.services.pairImportTab}
+              </button>
+            </div>
+
+            {error && <div className="alert-banner">{error}</div>}
+
+            {pairTab === "export" ? (
+              <form onSubmit={handleGeneratePairing} className="stack">
+                <div className="field">
+                  <label>{t.services.pairPin}</label>
+                  <input
+                    className="input"
+                    type="password"
+                    required
+                    minLength={4}
+                    value={pairPin}
+                    onChange={(e) => setPairPin(e.target.value)}
+                  />
+                </div>
+                <button type="submit" className="btn btn-primary" disabled={saving}>
+                  <QrCode size={15} />
+                  {t.services.pairGenerate}
+                </button>
+                {pairExport && (
+                  <div className="stack" style={{ alignItems: "center", marginTop: 8 }}>
+                    {pairExport.qrSvg && (
+                      <div
+                        style={{
+                          background: "#ffffff",
+                          padding: 12,
+                          borderRadius: 12,
+                          border: "1px solid var(--border-color)",
+                        }}
+                        dangerouslySetInnerHTML={{ __html: pairExport.qrSvg }}
+                      />
+                    )}
+                    <div className="input-row" style={{ width: "100%" }}>
+                      <input className="input" readOnly value={pairExport.payload} />
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(pairExport.payload);
+                          onNotify(t.services.pairCopied);
+                        }}
+                      >
+                        <Copy size={14} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </form>
+            ) : (
+              <form onSubmit={handleImportPairing} className="stack">
+                <div className="field">
+                  <label>{t.services.pairCode}</label>
+                  <textarea
+                    className="textarea"
+                    rows={3}
+                    required
+                    placeholder="AB3:..."
+                    value={pairImportCode}
+                    onChange={(e) => setPairImportCode(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>{t.services.pairPin}</label>
+                  <input
+                    className="input"
+                    type="password"
+                    required
+                    minLength={4}
+                    value={pairPin}
+                    onChange={(e) => setPairPin(e.target.value)}
+                  />
+                </div>
+                <div className="modal-footer">
+                  <button type="button" className="btn" onClick={() => setPairOpen(false)}>
+                    {t.services.cancel}
+                  </button>
+                  <button type="submit" className="btn btn-primary" disabled={saving}>
+                    {saving ? t.common.loading : t.services.pairImportBtn}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

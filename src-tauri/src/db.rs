@@ -56,6 +56,7 @@ impl Database {
                 transfers INTEGER NOT NULL DEFAULT 8,
                 checkers INTEGER NOT NULL DEFAULT 16,
                 bw_limit TEXT NOT NULL DEFAULT '',
+                backup_dir TEXT NOT NULL DEFAULT '',
                 last_run_at TEXT,
                 next_run_at TEXT,
                 last_status TEXT NOT NULL DEFAULT 'idle',
@@ -91,6 +92,11 @@ impl Database {
             ",
         )
         .map_err(|e| format!("SQLite migration failed: {e}"))?;
+        // Safe incremental column migration for existing v3 databases
+        let _ = conn.execute(
+            "ALTER TABLE jobs ADD COLUMN backup_dir TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         Ok(())
     }
 
@@ -101,7 +107,7 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, source_remote, source_path, dest_remote, dest_path, mode,
-                        schedule_cron, enabled, transfers, checkers, bw_limit,
+                        schedule_cron, enabled, transfers, checkers, bw_limit, backup_dir,
                         last_run_at, next_run_at, last_status, created_at
                  FROM jobs ORDER BY created_at DESC",
             )
@@ -123,10 +129,11 @@ impl Database {
                     transfers: row.get::<_, u32>(9)?,
                     checkers: row.get::<_, u32>(10)?,
                     bw_limit: row.get(11)?,
-                    last_run_at: row.get(12)?,
-                    next_run_at: row.get(13)?,
-                    last_status: row.get(14)?,
-                    created_at: row.get(15)?,
+                    backup_dir: row.get(12)?,
+                    last_run_at: row.get(13)?,
+                    next_run_at: row.get(14)?,
+                    last_status: row.get(15)?,
+                    created_at: row.get(16)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -170,6 +177,7 @@ impl Database {
             transfers: input.transfers.unwrap_or(8).clamp(1, 64),
             checkers: input.checkers.unwrap_or(16).clamp(1, 64),
             bw_limit: input.bw_limit.unwrap_or_default().trim().to_string(),
+            backup_dir: input.backup_dir.unwrap_or_default().trim().to_string(),
             last_run_at: None,
             next_run_at,
             last_status: "idle".into(),
@@ -179,9 +187,9 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO jobs (id, name, source_remote, source_path, dest_remote, dest_path, mode,
-                               schedule_cron, enabled, transfers, checkers, bw_limit,
+                               schedule_cron, enabled, transfers, checkers, bw_limit, backup_dir,
                                last_run_at, next_run_at, last_status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 job.id,
                 job.name,
@@ -195,6 +203,7 @@ impl Database {
                 job.transfers,
                 job.checkers,
                 job.bw_limit,
+                job.backup_dir,
                 job.last_run_at,
                 job.next_run_at,
                 job.last_status,
@@ -216,7 +225,7 @@ impl Database {
             "UPDATE jobs
              SET name = ?2, source_remote = ?3, source_path = ?4, dest_remote = ?5, dest_path = ?6,
                  mode = ?7, schedule_cron = ?8, enabled = ?9, transfers = ?10, checkers = ?11,
-                 bw_limit = ?12, next_run_at = ?13
+                 bw_limit = ?12, backup_dir = ?13, next_run_at = ?14
              WHERE id = ?1",
             params![
                 id,
@@ -239,6 +248,7 @@ impl Database {
                 input.transfers.unwrap_or(8).clamp(1, 64),
                 input.checkers.unwrap_or(16).clamp(1, 64),
                 input.bw_limit.unwrap_or_default().trim(),
+                input.backup_dir.unwrap_or_default().trim(),
                 next_run_at,
             ],
         )

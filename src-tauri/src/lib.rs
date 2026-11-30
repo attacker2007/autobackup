@@ -245,12 +245,18 @@ pub fn run() {
             commands::delete_job,
             commands::run_job_now,
             commands::stop_job_now,
+            commands::preview_job,
+            commands::verify_job_integrity,
             commands::list_services,
             commands::create_service,
             commands::delete_service,
             commands::check_service_session,
             commands::refresh_all_sessions,
             commands::authorize_service_oauth,
+            commands::authorize_service_pkce,
+            commands::create_crypt_vault,
+            commands::export_pairing,
+            commands::import_pairing,
             commands::import_rclone_config,
             commands::get_analytics,
             commands::list_runs,
@@ -259,6 +265,8 @@ pub fn run() {
             commands::list_plugins,
             commands::toggle_plugin,
             commands::get_plugins_dir,
+            commands::create_webhook_plugin,
+            commands::delete_plugin,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running AutoBackup");

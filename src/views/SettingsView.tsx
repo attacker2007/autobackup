@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Puzzle, RotateCw, Save } from "lucide-react";
+import { Plus, Puzzle, RotateCw, Save, Trash2 } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { Locale } from "../i18n/locales";
 import type { AppSettings, DaemonStatus, PluginManifest } from "../types";
@@ -13,6 +13,8 @@ interface SettingsViewProps {
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onRestartDaemon: () => Promise<void>;
   onTogglePlugin: (id: string, enabled: boolean) => Promise<void>;
+  onCreateWebhookPlugin: (name: string, url: string) => Promise<void>;
+  onDeletePlugin: (id: string) => Promise<void>;
 }
 
 export function SettingsView({
@@ -23,11 +25,15 @@ export function SettingsView({
   onSaveSettings,
   onRestartDaemon,
   onTogglePlugin,
+  onCreateWebhookPlugin,
+  onDeletePlugin,
 }: SettingsViewProps) {
   const { t } = useI18n();
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [whName, setWhName] = useState("");
+  const [whUrl, setWhUrl] = useState("");
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -142,21 +148,44 @@ export function SettingsView({
             />
             <span>{t.settings.notifications}</span>
           </label>
-          <div className="field" style={{ maxWidth: 280 }}>
-            <label>{t.settings.keepaliveMins}</label>
+          <label className="checkbox-row">
             <input
-              className="input"
-              type="number"
-              min={5}
-              max={240}
-              value={draft.sessionKeepaliveMins}
+              type="checkbox"
+              checked={draft.pauseOnMetered}
               onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  sessionKeepaliveMins: Number(e.target.value) || 30,
-                })
+                setDraft({ ...draft, pauseOnMetered: e.target.checked })
               }
             />
+            <span>{t.settings.pauseOnMetered}</span>
+          </label>
+          <div className="form-grid">
+            <div className="field">
+              <label>{t.settings.keepaliveMins}</label>
+              <input
+                className="input"
+                type="number"
+                min={5}
+                max={240}
+                value={draft.sessionKeepaliveMins}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    sessionKeepaliveMins: Number(e.target.value) || 30,
+                  })
+                }
+              />
+            </div>
+            <div className="field">
+              <label>{t.settings.oauthBrokerUrl}</label>
+              <input
+                className="input"
+                placeholder="https://oauth.yourdomain.workers.dev"
+                value={draft.oauthBrokerUrl}
+                onChange={(e) =>
+                  setDraft({ ...draft, oauthBrokerUrl: e.target.value })
+                }
+              />
+            </div>
           </div>
         </div>
       </div>
@@ -276,6 +305,49 @@ export function SettingsView({
         <div style={{ fontSize: 12, color: "var(--text-muted)", marginBottom: 12 }}>
           {t.settings.pluginsDir}: <code>{pluginsDir || "—"}</code>
         </div>
+        <div
+          className="form-grid"
+          style={{
+            marginBottom: 14,
+            padding: 12,
+            borderRadius: "var(--radius-sm)",
+            background: "var(--bg-subtle)",
+          }}
+        >
+          <div className="field">
+            <label>{t.settings.webhookName}</label>
+            <input
+              className="input"
+              placeholder="Discord Alerts"
+              value={whName}
+              onChange={(e) => setWhName(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label>{t.settings.webhookUrl}</label>
+            <div className="input-row">
+              <input
+                className="input"
+                placeholder="https://discord.com/api/webhooks/..."
+                value={whUrl}
+                onChange={(e) => setWhUrl(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={!whName.trim() || !whUrl.trim()}
+                onClick={async () => {
+                  await onCreateWebhookPlugin(whName.trim(), whUrl.trim());
+                  setWhName("");
+                  setWhUrl("");
+                }}
+              >
+                <Plus size={14} />
+                {t.settings.webhookCreate}
+              </button>
+            </div>
+          </div>
+        </div>
         {plugins.length === 0 ? (
           <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
             {t.settings.noPlugins}
@@ -292,23 +364,40 @@ export function SettingsView({
                   padding: "10px 12px",
                   borderRadius: "var(--radius-sm)",
                   background: "var(--bg-subtle)",
+                  gap: 10,
                 }}
               >
-                <div>
+                <div style={{ minWidth: 0 }}>
                   <strong>
                     {p.name} <span className="badge">v{p.version}</span>
                   </strong>
-                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: "var(--text-muted)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                    }}
+                  >
                     {p.description}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onTogglePlugin(p.id, !p.enabled)}
-                >
-                  {p.enabled ? "ON" : "OFF"}
-                </button>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onTogglePlugin(p.id, !p.enabled)}
+                  >
+                    {p.enabled ? "ON" : "OFF"}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onDeletePlugin(p.id)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
