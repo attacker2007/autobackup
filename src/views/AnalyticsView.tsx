@@ -1,7 +1,8 @@
+import { useState } from "react";
 import { BarChart3, RefreshCw } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { AnalyticsSummary, TransferRun } from "../types";
-import { formatBytes, formatDuration, formatSpeed } from "../utils/format";
+import { formatBytes, formatDuration, formatRelativeTime, formatSpeed, formatTimestamp } from "../utils/format";
 
 interface AnalyticsViewProps {
   analytics: AnalyticsSummary | null;
@@ -16,7 +17,14 @@ export function AnalyticsView({
   loading,
   onRefresh,
 }: AnalyticsViewProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const [statusFilter, setStatusFilter] = useState<"all" | "success" | "failed">("all");
+
+  const filteredRuns = runs.filter((r) => {
+    if (statusFilter === "success") return r.status === "success";
+    if (statusFilter === "failed") return r.status === "failed";
+    return true;
+  });
 
   const maxDailyBytes = Math.max(
     1,
@@ -172,13 +180,41 @@ export function AnalyticsView({
 
           {/* Recent Runs Table */}
           <div className="card">
-            <div style={{ fontWeight: 600, marginBottom: 12 }}>
-              {t.analytics.recentRuns}
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+                marginBottom: 12,
+              }}
+            >
+              <div style={{ fontWeight: 600 }}>{t.analytics.recentRuns}</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                {(
+                  [
+                    { id: "all", label: t.analytics.filterAll },
+                    { id: "success", label: t.analytics.filterPassed },
+                    { id: "failed", label: t.analytics.filterFailed },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    className={`btn btn-sm ${statusFilter === f.id ? "btn-primary" : ""}`}
+                    onClick={() => setStatusFilter(f.id)}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="table-wrap">
               <table className="table">
                 <thead>
                   <tr>
+                    <th>{t.analytics.colTime}</th>
                     <th>{t.analytics.colJob}</th>
                     <th>{t.analytics.colRoute}</th>
                     <th>{t.analytics.colMode}</th>
@@ -189,12 +225,32 @@ export function AnalyticsView({
                   </tr>
                 </thead>
                 <tbody>
-                  {runs.map((run) => {
+                  {filteredRuns.map((run) => {
                     const statusKey = run.status as keyof typeof t.status;
+                    const rel = formatRelativeTime(run.startedAt, locale);
                     return (
                       <tr key={run.id}>
+                        <td style={{ color: "var(--text-secondary)" }}>
+                          <div>{formatTimestamp(run.startedAt, locale)}</div>
+                          {rel && (
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{rel}</div>
+                          )}
+                        </td>
                         <td>
                           <strong>{run.jobName}</strong>
+                          {run.errorMessage && run.status === "failed" && (
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--danger)",
+                                marginTop: 2,
+                                whiteSpace: "normal",
+                                maxWidth: 280,
+                              }}
+                            >
+                              {run.errorMessage}
+                            </div>
+                          )}
                         </td>
                         <td style={{ color: "var(--text-secondary)" }}>
                           <code>{run.sourceLabel}</code> → <code>{run.destLabel}</code>

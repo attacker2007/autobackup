@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Download, FileUp, Link2, Plus, Puzzle, RotateCw, Save, ShieldCheck, Trash2 } from "lucide-react";
 import { ErrorCard } from "../components/ErrorCard";
 import { Hint } from "../components/Hint";
@@ -46,6 +46,9 @@ export function SettingsView({
 }: SettingsViewProps) {
   const { t } = useI18n();
   const [draft, setDraft] = useState<AppSettings>(settings);
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
   const [saving, setSaving] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -453,6 +456,56 @@ export function SettingsView({
             />
             <span>{t.settings.pauseOnMetered}</span>
           </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={draft.autoUpdate}
+              onChange={(e) =>
+                setDraft({ ...draft, autoUpdate: e.target.checked })
+              }
+            />
+            <span className="label-with-hint">
+              <span>{t.settings.autoUpdate}</span>
+              <Hint text={t.hints.autoUpdate} />
+            </span>
+          </label>
+          <div className="form-grid">
+            <div className="field">
+              <label className="label-with-hint">
+                <span>{t.settings.maxRetries}</span>
+                <Hint text={t.hints.retries} />
+              </label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                max={5}
+                value={draft.maxRetries}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    maxRetries: Math.max(0, Math.min(5, Number(e.target.value) || 0)),
+                  })
+                }
+              />
+            </div>
+            <div className="field">
+              <label>{t.settings.retryDelaySecs}</label>
+              <input
+                className="input"
+                type="number"
+                min={10}
+                max={300}
+                value={draft.retryDelaySecs}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    retryDelaySecs: Math.max(10, Math.min(300, Number(e.target.value) || 30)),
+                  })
+                }
+              />
+            </div>
+          </div>
           <div className="form-grid">
             <div className="field">
               <label className="label-with-hint">

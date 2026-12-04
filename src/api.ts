@@ -12,6 +12,7 @@ import type {
   DryRunResult,
   IntegrityResult,
   LiveStats,
+  LocalDirListing,
   PairingExport,
   PkceOAuthInput,
   PluginManifest,
@@ -20,6 +21,7 @@ import type {
   TransferJob,
   TransferRun,
   UpdateInfo,
+  UpdateProgress,
 } from "./types";
 
 export const api = {
@@ -29,6 +31,10 @@ export const api = {
   getLiveStats: () => invoke<LiveStats>("get_live_stats"),
   onLiveStats: (cb: (stats: LiveStats) => void): Promise<UnlistenFn> =>
     listen<LiveStats>("stats:live", (event) => cb(event.payload)),
+  onJobsUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen("jobs:updated", () => cb()),
+  onUpdateStatus: (cb: (status: UpdateProgress) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgress>("update:status", (event) => cb(event.payload)),
 
   // Jobs
   listJobs: () => invoke<TransferJob[]>("list_jobs"),
@@ -89,10 +95,18 @@ export const api = {
   installPluginFromFile: (path: string) =>
     invoke<PluginManifest>("install_plugin_from_file", { path }),
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+  getUpdateStatus: () => invoke<UpdateProgress>("get_update_status"),
+  installUpdateNow: (force = false) => invoke<void>("install_update_now", { force }),
 
-  // Native File/Folder Picker
+  // Native File/Folder Picker & Cross-Platform Local Browser
+  listLocalEntries: (path?: string) =>
+    invoke<LocalDirListing>("list_local_entries", { path: path ?? null }),
   pickFolder: async (): Promise<string | null> => {
     const res = await open({ directory: true, multiple: false });
+    return typeof res === "string" ? res : null;
+  },
+  pickFile: async (): Promise<string | null> => {
+    const res = await open({ directory: false, multiple: false });
     return typeof res === "string" ? res : null;
   },
   pickConfFile: async (): Promise<string | null> => {

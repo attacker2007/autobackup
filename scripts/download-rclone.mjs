@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import https from "node:https";
+import zlib from "node:zlib";
 import { execSync } from "node:child_process";
 
 const TARGETS = {
@@ -31,9 +32,12 @@ const TARGETS = {
     inner: "rclone",
   },
   "android-arm64": {
-    url: "https://downloads.rclone.org/rclone-current-linux-arm64.zip",
+    // Official Android NDK CGO binary (uses Android native Bionic DNS & system CA certs, avoiding Linux /etc/resolv.conf 500 errors)
+    url: "https://beta.rclone.org/v1.72.0/testbuilds/rclone-android-21-armv8a.gz",
     out: "rclone-aarch64-linux-android",
     inner: "rclone",
+    isGzip: true,
+    dynamicAndroid: true,
   },
 };
 
@@ -73,11 +77,57 @@ function download(url, dest) {
   });
 }
 
+function fetchText(url) {
+  return new Promise((resolve, reject) => {
+    https
+      .get(url, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          return fetchText(res.headers.location).then(resolve, reject);
+        }
+        if (res.statusCode !== 200) {
+          return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
+        }
+        let data = "";
+        res.on("data", (c) => (data += c));
+        res.on("end", () => resolve(data));
+      })
+      .on("error", reject);
+  });
+}
+
+let downloadUrl = spec.url;
+if (spec.dynamicAndroid) {
+  try {
+    const versionText = (await fetchText("https://downloads.rclone.org/version.txt")).trim();
+    const ver = versionText.split(/\s+/)[1];
+    if (ver && ver.startsWith("v")) {
+      downloadUrl = `https://beta.rclone.org/${ver}/testbuilds/rclone-android-21-armv8a.gz`;
+    }
+  } catch {
+    // Fall back to pinned Android NDK release URL
+  }
+}
+
+if (spec.isGzip) {
+  const tmpGz = path.join(binDir, `rclone-${key}.gz`);
+  console.log(`[rclone] Downloading native Android binary ${downloadUrl} ...`);
+  await download(downloadUrl, tmpGz);
+  const compressed = fs.readFileSync(tmpGz);
+  const decompressed = zlib.gunzipSync(compressed);
+  fs.writeFileSync(outPath, decompressed);
+  if (process.platform !== "win32") {
+    fs.chmodSync(outPath, 0o755);
+  }
+  fs.rmSync(tmpGz, { force: true });
+  console.log(`[rclone] Installed native Android binary -> ${outPath}`);
+  process.exit(0);
+}
+
 const tmpZip = path.join(binDir, `rclone-${key}.zip`);
 const tmpDir = path.join(binDir, `_extract_${key}`);
 
-console.log(`[rclone] Downloading ${spec.url} ...`);
-await download(spec.url, tmpZip);
+console.log(`[rclone] Downloading ${downloadUrl} ...`);
+await download(downloadUrl, tmpZip);
 
 fs.rmSync(tmpDir, { recursive: true, force: true });
 fs.mkdirSync(tmpDir, { recursive: true });

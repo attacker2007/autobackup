@@ -34,3 +34,20 @@ export function formatTimestamp(iso: string | null | undefined, locale: string):
     minute: "2-digit",
   }).format(d);
 }
+
+export function formatRelativeTime(iso: string | null | undefined, locale: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const diffSec = Math.round((d.getTime() - Date.now()) / 1000);
+  try {
+    const rtf = new Intl.RelativeTimeFormat(locale, { numeric: "auto", style: "short" });
+    const abs = Math.abs(diffSec);
+    if (abs < 60) return rtf.format(diffSec, "second");
+    if (abs < 3600) return rtf.format(Math.round(diffSec / 60), "minute");
+    if (abs < 86400) return rtf.format(Math.round(diffSec / 3600), "hour");
+    return rtf.format(Math.round(diffSec / 86400), "day");
+  } catch {
+    return "";
+  }
+}

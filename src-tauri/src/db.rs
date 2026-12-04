@@ -17,11 +17,35 @@ impl Database {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create db dir: {e}"))?;
         }
-        // Safety snapshot before opening/migrating so app updates never lose user data
-        if db_path.is_file() {
-            let bak_path = db_path.with_extension("db.bak");
-            let _ = std::fs::copy(db_path, &bak_path);
-        }
+        let bak_path = db_path.with_extension("db.bak");
+        let conn = match Self::open_and_verify(db_path) {
+            Ok(c) => {
+                // Only snapshot verified healthy DB so we never overwrite a good backup with a corrupt DB
+                if db_path.is_file() {
+                    let _ = std::fs::copy(db_path, &bak_path);
+                }
+                c
+            }
+            Err(err) => {
+                if bak_path.is_file() {
+                    tracing::warn!("Primary DB failed integrity check ({err}); restoring from backup");
+                    let _ = std::fs::copy(&bak_path, db_path);
+                    Self::open_and_verify(db_path)
+                        .map_err(|e| format!("Failed to recover SQLite from backup: {e}"))?
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn open_and_verify(db_path: &Path) -> Result<Connection, String> {
         let conn = Connection::open(db_path).map_err(|e| format!("Failed to open SQLite: {e}"))?;
 
         // Low-resource, high-throughput SQLite tuning
@@ -37,11 +61,14 @@ impl Database {
         )
         .map_err(|e| format!("Failed to configure SQLite PRAGMAs: {e}"))?;
 
-        let db = Self {
-            conn: Mutex::new(conn),
-        };
-        db.migrate()?;
-        Ok(db)
+        let check: String = conn
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .map_err(|e| format!("SQLite quick_check failed: {e}"))?;
+        if !check.eq_ignore_ascii_case("ok") {
+            return Err(format!("SQLite integrity check failed: {check}"));
+        }
+
+        Ok(conn)
     }
 
     fn migrate(&self) -> Result<(), String> {
@@ -97,12 +124,42 @@ impl Database {
             ",
         )
         .map_err(|e| format!("SQLite migration failed: {e}"))?;
-        // Safe incremental column migration for existing v3 databases
+        // Safe incremental column migrations for existing v3 databases
         let _ = conn.execute(
             "ALTER TABLE jobs ADD COLUMN backup_dir TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute("ALTER TABLE jobs ADD COLUMN last_error TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE jobs ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(())
+    }
+
+    /// Reconciles any zombie "running" runs/jobs left behind if the app crashed or restarted mid-transfer.
+    pub fn recover_interrupted_runs(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let msg = "Interrupted by app shutdown or restart";
+        let runs_fixed = conn
+            .execute(
+                "UPDATE runs
+                 SET status = 'failed',
+                     error_message = COALESCE(error_message, ?1),
+                     finished_at = COALESCE(finished_at, ?2)
+                 WHERE status = 'running'",
+                params![msg, now],
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "UPDATE jobs
+             SET last_status = 'failed',
+                 last_error = COALESCE(last_error, ?1)
+             WHERE last_status IN ('running', 'retrying')",
+            params![msg],
+        );
+        Ok(runs_fixed)
     }
 
     // ── Jobs ──────────────────────────────────────────────────────────────────
@@ -113,7 +170,7 @@ impl Database {
             .prepare(
                 "SELECT id, name, source_remote, source_path, dest_remote, dest_path, mode,
                         schedule_cron, enabled, transfers, checkers, bw_limit, backup_dir,
-                        last_run_at, next_run_at, last_status, created_at
+                        last_run_at, next_run_at, last_status, last_error, consecutive_failures, created_at
                  FROM jobs ORDER BY created_at DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -138,7 +195,9 @@ impl Database {
                     last_run_at: row.get(13)?,
                     next_run_at: row.get(14)?,
                     last_status: row.get(15)?,
-                    created_at: row.get(16)?,
+                    last_error: row.get(16)?,
+                    consecutive_failures: row.get::<_, i64>(17).unwrap_or(0).max(0) as u32,
+                    created_at: row.get(18)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -186,6 +245,8 @@ impl Database {
             last_run_at: None,
             next_run_at,
             last_status: "idle".into(),
+            last_error: None,
+            consecutive_failures: 0,
             created_at: now,
         };
 
@@ -291,6 +352,57 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn set_job_next_run(&self, id: &str, next_run_at: Option<&str>) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE jobs SET next_run_at = ?2 WHERE id = ?1",
+            params![id, next_run_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Updates job outcome, error text, consecutive failure counter, and next scheduled run time.
+    /// Returns the updated consecutive_failures count.
+    pub fn record_job_outcome(
+        &self,
+        id: &str,
+        status: &str,
+        last_run_at: Option<&str>,
+        next_run_at: Option<&str>,
+        last_error: Option<&str>,
+        reset_failures: bool,
+        increment_failures: bool,
+    ) -> Result<u32, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let fail_expr = if reset_failures {
+            "0"
+        } else if increment_failures {
+            "consecutive_failures + 1"
+        } else {
+            "consecutive_failures"
+        };
+        let sql = format!(
+            "UPDATE jobs
+             SET last_status = ?2,
+                 last_run_at = COALESCE(?3, last_run_at),
+                 next_run_at = CASE WHEN ?4 IS NOT NULL THEN ?4 ELSE next_run_at END,
+                 last_error = ?5,
+                 consecutive_failures = {fail_expr}
+             WHERE id = ?1"
+        );
+        conn.execute(&sql, params![id, status, last_run_at, next_run_at, last_error])
+            .map_err(|e| e.to_string())?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT consecutive_failures FROM jobs WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        Ok(count.max(0) as u32)
     }
 
     pub fn delete_job(&self, id: &str) -> Result<(), String> {

@@ -1,19 +1,20 @@
 use crate::db::Database;
 use crate::engine::oauth::run_pkce_oauth;
 use crate::engine::pairing::{export_pairing_bundle, import_pairing_bundle};
-use crate::engine::rcd::RcloneDaemon;
+use crate::engine::rcd::{normalize_local_path, RcloneDaemon};
 use crate::engine::session::SessionManager;
 use crate::models::{
     AnalyticsSummary, AppSettings, CatalogPlugin, CreateCryptInput, CreateJobInput,
-    CreateRemoteInput, DaemonStatus, DryRunResult, IntegrityResult, LiveStats, PairingExport,
-    PkceOAuthInput, PluginManifest, ServiceRemote, SessionHealth, TransferJob, TransferRun,
-    UpdateInfo,
+    CreateRemoteInput, DaemonStatus, DryRunResult, IntegrityResult, LiveStats, LocalDirListing,
+    LocalEntry, PairingExport, PkceOAuthInput, PluginManifest, ServiceRemote, SessionHealth,
+    TransferJob, TransferRun, UpdateInfo, UpdateProgress,
 };
 use crate::plugins::PluginHost;
-use crate::scheduler::{compute_next_run, JobScheduler};
+use crate::scheduler::{compute_next_run, validate_cron, JobScheduler};
+use crate::updater::UpdateManager;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -21,6 +22,7 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub scheduler: Arc<JobScheduler>,
     pub plugins: Arc<PluginHost>,
+    pub updater: Arc<UpdateManager>,
 }
 
 // ── Daemon & Live Stats ───────────────────────────────────────────────────────
@@ -47,25 +49,60 @@ pub async fn get_live_stats(state: State<'_, AppState>) -> Result<LiveStats, Str
 
 #[tauri::command]
 pub async fn list_jobs(state: State<'_, AppState>) -> Result<Vec<TransferJob>, String> {
+    state.scheduler.reconcile_schedules().await;
     state.db.list_jobs()
+}
+
+async fn validate_and_normalize_job_input(
+    state: &State<'_, AppState>,
+    input: &mut CreateJobInput,
+) -> Result<(), String> {
+    if input.name.trim().is_empty() {
+        return Err("Job name is required".into());
+    }
+
+    let is_local_src = input.source_remote.trim().is_empty()
+        || input.source_remote.eq_ignore_ascii_case("local");
+    let is_local_dst = input.dest_remote.trim().is_empty()
+        || input.dest_remote.eq_ignore_ascii_case("local");
+
+    if is_local_src {
+        let normalized = normalize_local_path(&input.source_path);
+        if normalized.is_empty() {
+            return Err("Source path is required for local endpoints".into());
+        }
+        let path = std::path::Path::new(&normalized);
+        if !path.exists() {
+            return Err(format!(
+                "Source path does not exist: '{normalized}'. Please choose an existing file or folder."
+            ));
+        }
+        std::fs::metadata(path).map_err(|e| {
+            format!("Cannot read source path '{normalized}': {e}. Check storage permissions.")
+        })?;
+        input.source_path = normalized;
+    } else {
+        state
+            .daemon
+            .check_remote_path_exists(&input.source_remote, &input.source_path)
+            .await?;
+    }
+
+    if is_local_dst && !input.dest_path.trim().is_empty() {
+        input.dest_path = normalize_local_path(&input.dest_path);
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn create_job(
     state: State<'_, AppState>,
-    input: CreateJobInput,
+    mut input: CreateJobInput,
 ) -> Result<TransferJob, String> {
-    if input.name.trim().is_empty() {
-        return Err("Job name is required".into());
-    }
-    if input.source_path.trim().is_empty() && input.source_remote.eq_ignore_ascii_case("local") {
-        return Err("Source path is required for local endpoints".into());
-    }
-    let next_run = if input.enabled {
-        compute_next_run(&input.schedule_cron)
-    } else {
-        None
-    };
+    validate_and_normalize_job_input(&state, &mut input).await?;
+    let validated_next = validate_cron(&input.schedule_cron)?;
+    let next_run = if input.enabled { validated_next } else { None };
     state.db.create_job(input, next_run)
 }
 
@@ -73,14 +110,155 @@ pub async fn create_job(
 pub async fn update_job(
     state: State<'_, AppState>,
     id: String,
-    input: CreateJobInput,
+    mut input: CreateJobInput,
 ) -> Result<TransferJob, String> {
-    let next_run = if input.enabled {
-        compute_next_run(&input.schedule_cron)
-    } else {
-        None
-    };
+    validate_and_normalize_job_input(&state, &mut input).await?;
+    let validated_next = validate_cron(&input.schedule_cron)?;
+    let next_run = if input.enabled { validated_next } else { None };
     state.db.update_job(&id, input, next_run)
+}
+
+/// Cross-platform local file & folder browser (works reliably on Android, Windows, macOS, Linux).
+#[tauri::command]
+pub async fn list_local_entries(path: Option<String>) -> Result<LocalDirListing, String> {
+    let roots = discover_local_roots();
+    let requested = path
+        .as_deref()
+        .map(normalize_local_path)
+        .filter(|s| !s.is_empty());
+
+    let dir_path = match requested {
+        Some(p) => PathBuf::from(p),
+        None => roots
+            .first()
+            .map(|r| PathBuf::from(&r.path))
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+
+    if !dir_path.is_dir() {
+        return Err(format!(
+            "Folder does not exist or cannot be accessed: {}",
+            dir_path.display()
+        ));
+    }
+
+    let read_dir = std::fs::read_dir(&dir_path).map_err(|e| {
+        format!(
+            "Cannot open '{}': {e}. On Android, grant All Files Access in App Settings.",
+            dir_path.display()
+        )
+    })?;
+
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        entries.push(LocalEntry {
+            name,
+            path: entry.path().to_string_lossy().to_string(),
+            is_dir: meta.is_dir(),
+            size: if meta.is_file() { meta.len() } else { 0 },
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    let parent_path = dir_path.parent().and_then(|p| {
+        let s = p.to_string_lossy().to_string();
+        if s.is_empty() || s == dir_path.to_string_lossy() {
+            None
+        } else {
+            Some(s)
+        }
+    });
+
+    Ok(LocalDirListing {
+        current_path: dir_path.to_string_lossy().to_string(),
+        parent_path,
+        roots,
+        entries,
+    })
+}
+
+fn discover_local_roots() -> Vec<LocalEntry> {
+    let mut roots = Vec::new();
+
+    #[cfg(target_os = "android")]
+    {
+        for (label, p) in [
+            ("Internal Storage", "/storage/emulated/0"),
+            ("Downloads", "/storage/emulated/0/Download"),
+            ("Camera / DCIM", "/storage/emulated/0/DCIM"),
+            ("Documents", "/storage/emulated/0/Documents"),
+            ("Pictures", "/storage/emulated/0/Pictures"),
+        ] {
+            if std::path::Path::new(p).is_dir() {
+                roots.push(LocalEntry {
+                    name: label.into(),
+                    path: p.into(),
+                    is_dir: true,
+                    size: 0,
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if std::path::Path::new(&profile).is_dir() {
+                roots.push(LocalEntry {
+                    name: "Home".into(),
+                    path: profile,
+                    is_dir: true,
+                    size: 0,
+                });
+            }
+        }
+        for drive in b'C'..=b'Z' {
+            let p = format!("{}:\\", drive as char);
+            if std::path::Path::new(&p).is_dir() {
+                roots.push(LocalEntry {
+                    name: format!("{}:", drive as char),
+                    path: p,
+                    is_dir: true,
+                    size: 0,
+                });
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if std::path::Path::new(&home).is_dir() {
+                roots.push(LocalEntry {
+                    name: "Home".into(),
+                    path: home,
+                    is_dir: true,
+                    size: 0,
+                });
+            }
+        }
+        roots.push(LocalEntry {
+            name: "/".into(),
+            path: "/".into(),
+            is_dir: true,
+            size: 0,
+        });
+    }
+
+    roots
 }
 
 #[tauri::command]
@@ -443,96 +621,35 @@ pub async fn install_plugin_from_file(
     state.plugins.install_from_file(&PathBuf::from(path)).await
 }
 
-// ── Non-Destructive Update Checker ────────────────────────────────────────────
+// ── Automatic GitHub Updater ──────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn check_for_updates() -> Result<UpdateInfo, String> {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    let client = reqwest::Client::builder()
-        .user_agent("AutoBackup-Updater/3.0")
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let resp = client
-        .get("https://api.github.com/repos/attacker2007/autobackup/releases/latest")
-        .send()
-        .await
-        .map_err(|e| format!("Could not check for updates: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Ok(UpdateInfo {
-            has_update: false,
-            current_version: current.clone(),
-            latest_version: current,
-            release_url: "https://github.com/attacker2007/autobackup/releases".into(),
-            download_url: None,
-            release_notes: String::new(),
-        });
-    }
-
-    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let tag = body
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&current);
-    let latest = tag.trim_start_matches('v').to_string();
-    let release_url = body
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/attacker2007/autobackup/releases")
-        .to_string();
-    let release_notes = body
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let wanted_ext = if cfg!(target_os = "windows") {
-        ".exe"
-    } else if cfg!(target_os = "macos") {
-        ".dmg"
-    } else if cfg!(target_os = "android") {
-        ".apk"
-    } else {
-        ""
-    };
-
-    let download_url = body
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .and_then(|assets| {
-            assets.iter().find_map(|a| {
-                let name = a.get("name").and_then(|v| v.as_str())?;
-                if !wanted_ext.is_empty() && name.ends_with(wanted_ext) {
-                    a.get("browser_download_url")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-        });
-
-    Ok(UpdateInfo {
-        has_update: is_newer_semver(&latest, &current),
-        current_version: current,
-        latest_version: latest,
-        release_url,
-        download_url,
-        release_notes,
-    })
+pub async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateInfo, String> {
+    state.updater.check_for_updates(Some(&app)).await
 }
 
-fn is_newer_semver(latest: &str, current: &str) -> bool {
-    let parse = |s: &str| -> (u32, u32, u32) {
-        let core = s.split('-').next().unwrap_or(s);
-        let mut parts = core.split('.').filter_map(|p| p.parse::<u32>().ok());
-        (
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-        )
-    };
-    parse(latest) > parse(current)
+#[tauri::command]
+pub async fn get_update_status(state: State<'_, AppState>) -> Result<UpdateProgress, String> {
+    Ok(state.updater.status().await)
+}
+
+#[tauri::command]
+pub async fn install_update_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<(), String> {
+    let updater = Arc::clone(&state.updater);
+    let daemon = Arc::clone(&state.daemon);
+    let scheduler = Arc::clone(&state.scheduler);
+    let force_flag = force.unwrap_or(false);
+    tokio::spawn(async move {
+        let _ = updater
+            .download_and_install(app, daemon, scheduler, force_flag)
+            .await;
+    });
+    Ok(())
 }

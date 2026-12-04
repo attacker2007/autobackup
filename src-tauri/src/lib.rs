@@ -4,6 +4,7 @@ pub mod engine;
 pub mod models;
 pub mod plugins;
 pub mod scheduler;
+pub mod updater;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +14,7 @@ use crate::engine::rcd::RcloneDaemon;
 use crate::engine::session::SessionManager;
 use crate::plugins::PluginHost;
 use crate::scheduler::JobScheduler;
+use crate::updater::UpdateManager;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,12 +86,15 @@ pub fn run() {
             let resource_dir = app.path().resource_dir().ok();
 
             let db = Arc::new(Database::open(&db_path).expect("Failed to initialize SQLite DB"));
+            let _ = db.recover_interrupted_runs();
             let daemon = RcloneDaemon::new(rclone_conf, resource_dir);
             let sessions = SessionManager::new(Arc::clone(&daemon));
             let plugins = PluginHost::new(&config_dir);
+            let updater = UpdateManager::new();
             let scheduler = JobScheduler::new(
                 Arc::clone(&db),
                 Arc::clone(&daemon),
+                Arc::clone(&sessions),
                 Arc::clone(&plugins),
             );
 
@@ -99,9 +104,12 @@ pub fn run() {
             let scheduler_bg = Arc::clone(&scheduler);
             let db_bg = Arc::clone(&db);
             let plugins_bg = Arc::clone(&plugins);
+            let updater_bg = Arc::clone(&updater);
             let app_handle = app.handle().clone();
 
             tauri::async_runtime::spawn(async move {
+                scheduler_bg.set_app_handle(app_handle.clone()).await;
+                scheduler_bg.reconcile_schedules().await;
                 let _ = plugins_bg.reload().await;
 
                 if let Err(err) = daemon_bg.start().await {
@@ -140,17 +148,47 @@ pub fn run() {
                     }
                 });
 
-                // 3. Adaptive Live Stats Broadcaster (1s when transferring, 10s when idle)
+                // 3. Adaptive Live Stats Broadcaster (1s when transferring, 8s when idle)
                 let daemon_stats = Arc::clone(&daemon_bg);
                 let sched_stats = Arc::clone(&scheduler_bg);
+                let stats_handle = app_handle.clone();
                 tokio::spawn(async move {
                     loop {
                         let active_ids = sched_stats.active_job_ids().await;
                         let is_busy = !active_ids.is_empty();
                         let stats = daemon_stats.live_stats(active_ids).await;
-                        let _ = app_handle.emit("stats:live", &stats);
+                        let _ = stats_handle.emit("stats:live", &stats);
                         let sleep_ms = if is_busy { 1000 } else { 8000 };
                         tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    }
+                });
+
+                // 4. Background GitHub Auto-Update Loop (checks 15s after launch, then every 4 hours)
+                let upd_loop = Arc::clone(&updater_bg);
+                let db_upd = Arc::clone(&db_bg);
+                let daemon_upd = Arc::clone(&daemon_bg);
+                let sched_upd = Arc::clone(&scheduler_bg);
+                let upd_handle = app_handle.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    loop {
+                        let auto_enabled = db_upd
+                            .get_settings()
+                            .map(|s| s.auto_update)
+                            .unwrap_or(true);
+                        if let Ok(info) = upd_loop.check_for_updates(Some(&upd_handle)).await {
+                            if info.has_update && auto_enabled && info.download_url.is_some() {
+                                let _ = upd_loop
+                                    .download_and_install(
+                                        upd_handle.clone(),
+                                        Arc::clone(&daemon_upd),
+                                        Arc::clone(&sched_upd),
+                                        false,
+                                    )
+                                    .await;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(4 * 60 * 60)).await;
                     }
                 });
             });
@@ -232,6 +270,7 @@ pub fn run() {
                 sessions,
                 scheduler,
                 plugins,
+                updater,
             });
 
             Ok(())
@@ -276,6 +315,9 @@ pub fn run() {
             commands::install_plugin_from_url,
             commands::install_plugin_from_file,
             commands::check_for_updates,
+            commands::get_update_status,
+            commands::install_update_now,
+            commands::list_local_entries,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running AutoBackup");

@@ -15,6 +15,7 @@ import type {
   TransferJob,
   TransferRun,
   UpdateInfo,
+  UpdateProgress,
 } from "./types";
 import { formatSpeed } from "./utils/format";
 import { TransfersView } from "./views/TransfersView";
@@ -37,6 +38,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   notificationsEnabled: true,
   oauthBrokerUrl: "",
   pauseOnMetered: false,
+  autoUpdate: true,
+  maxRetries: 2,
+  retryDelaySecs: 30,
 };
 
 const DEFAULT_LIVE_STATS: LiveStats = {
@@ -76,6 +80,7 @@ function AppShell({
   const [pluginsDir, setPluginsDir] = useState("");
   const [liveStats, setLiveStats] = useState<LiveStats>(DEFAULT_LIVE_STATS);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [dismissedUpdate, setDismissedUpdate] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState<boolean>(() => {
     try {
@@ -171,19 +176,52 @@ function AppShell({
     refreshPlugins();
     checkUpdates(true);
     api.getLiveStats().then(setLiveStats).catch(() => {});
+    api.getUpdateStatus().then(setUpdateProgress).catch(() => {});
 
-    let unlisten: (() => void) | undefined;
+    let unlistenStats: (() => void) | undefined;
+    let unlistenJobs: (() => void) | undefined;
+    let unlistenUpdate: (() => void) | undefined;
+
     api
       .onLiveStats((stats) => {
         setLiveStats(stats);
       })
       .then((fn) => {
-        unlisten = fn;
+        unlistenStats = fn;
+      })
+      .catch(() => {});
+
+    api
+      .onJobsUpdated(() => {
+        refreshCore();
+        refreshAnalytics();
+      })
+      .then((fn) => {
+        unlistenJobs = fn;
+      })
+      .catch(() => {});
+
+    api
+      .onUpdateStatus((status) => {
+        setUpdateProgress(status);
+        if (
+          status.stage === "available" ||
+          status.stage === "downloading" ||
+          status.stage === "waiting_for_jobs" ||
+          status.stage === "restarting"
+        ) {
+          setDismissedUpdate(false);
+        }
+      })
+      .then((fn) => {
+        unlistenUpdate = fn;
       })
       .catch(() => {});
 
     return () => {
-      unlisten?.();
+      unlistenStats?.();
+      unlistenJobs?.();
+      unlistenUpdate?.();
     };
   }, [refreshCore, refreshAnalytics, refreshPlugins, checkUpdates]);
 
@@ -296,37 +334,106 @@ function AppShell({
 
       {/* Main Content */}
       <main className="main-content">
-        {updateInfo?.hasUpdate && !dismissedUpdate && (
-          <div className="update-banner">
-            <div>
-              <strong>
-                {t.settings.updateAvailable}: v{updateInfo.latestVersion}
-              </strong>{" "}
-              <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-                — {t.settings.updateSafeNote}
-              </span>
+        {(() => {
+          const stage = updateProgress?.stage ?? "idle";
+          const showBanner =
+            !dismissedUpdate &&
+            (updateInfo?.hasUpdate ||
+              stage === "available" ||
+              stage === "downloading" ||
+              stage === "waiting_for_jobs" ||
+              stage === "installing" ||
+              stage === "restarting");
+          if (!showBanner) return null;
+
+          const ver = updateProgress?.latestVersion ?? updateInfo?.latestVersion ?? "";
+          const releaseUrl = updateProgress?.releaseUrl ?? updateInfo?.releaseUrl;
+          const downloadUrl = updateProgress?.downloadUrl ?? updateInfo?.downloadUrl;
+          const isDownloading = stage === "downloading";
+          const isWaiting = stage === "waiting_for_jobs";
+          const isRestarting = stage === "installing" || stage === "restarting";
+
+          return (
+            <div className="update-banner">
+              <div style={{ flex: 1, minWidth: 220 }}>
+                {isDownloading ? (
+                  <>
+                    <strong>
+                      {t.settings.updateDownloading} v{ver} ({Math.round(updateProgress?.percent ?? 0)}%)
+                    </strong>
+                    <div className="progress-track" style={{ marginTop: 6, maxWidth: 320 }}>
+                      <div
+                        className="progress-fill"
+                        style={{
+                          width: `${Math.min(100, Math.max(2, updateProgress?.percent ?? 0))}%`,
+                        }}
+                      />
+                    </div>
+                  </>
+                ) : isWaiting ? (
+                  <strong>
+                    v{ver} — {t.settings.updateWaitingJobs}
+                  </strong>
+                ) : isRestarting ? (
+                  <strong>{t.settings.updateRestarting}</strong>
+                ) : (
+                  <>
+                    <strong>
+                      {t.settings.updateAvailable}: v{ver}
+                    </strong>{" "}
+                    <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+                      — {t.settings.updateSafeNote}
+                    </span>
+                  </>
+                )}
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {isWaiting && (
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => api.installUpdateNow(true)}
+                  >
+                    <Download size={14} />
+                    {t.settings.updateRestartNow}
+                  </button>
+                )}
+                {!isDownloading && !isWaiting && !isRestarting && (
+                  <>
+                    {downloadUrl ? (
+                      <button
+                        className="btn btn-primary btn-sm"
+                        onClick={() => api.installUpdateNow(false)}
+                      >
+                        <Download size={14} />
+                        {t.settings.updateInstallRestart}
+                      </button>
+                    ) : releaseUrl ? (
+                      <a
+                        className="btn btn-primary btn-sm"
+                        href={releaseUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ textDecoration: "none" }}
+                      >
+                        <Download size={14} />
+                        {t.settings.updateDownload}
+                      </a>
+                    ) : null}
+                  </>
+                )}
+                {!isRestarting && (
+                  <button
+                    className="icon-btn"
+                    onClick={() => setDismissedUpdate(true)}
+                    title={t.common.close}
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <a
-                className="btn btn-primary btn-sm"
-                href={updateInfo.downloadUrl ?? updateInfo.releaseUrl}
-                target="_blank"
-                rel="noreferrer"
-                style={{ textDecoration: "none" }}
-              >
-                <Download size={14} />
-                {t.settings.updateDownload}
-              </a>
-              <button
-                className="icon-btn"
-                onClick={() => setDismissedUpdate(true)}
-                title={t.common.close}
-              >
-                <X size={14} />
-              </button>
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         {tab === "transfers" && (
           <TransfersView
@@ -335,6 +442,7 @@ function AppShell({
             liveStats={liveStats}
             loading={loading}
             enabledPlugins={enabledPlugins}
+            platform={daemonStatus?.platform}
             onRefresh={refreshCore}
             onNotify={notify}
           />

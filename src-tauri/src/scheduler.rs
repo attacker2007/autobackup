@@ -1,14 +1,18 @@
 use crate::db::Database;
 use crate::engine::rcd::RcloneDaemon;
+use crate::engine::session::SessionManager;
 use crate::models::{TransferJob, TransferRun};
 use crate::plugins::PluginHost;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, Timelike, Utc};
 use cron::Schedule;
 use std::collections::HashMap;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tauri::{AppHandle, Emitter};
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 struct ActiveRun {
@@ -21,22 +25,52 @@ struct ActiveRun {
 pub struct JobScheduler {
     db: Arc<Database>,
     daemon: Arc<RcloneDaemon>,
+    sessions: Arc<SessionManager>,
     plugins: Arc<PluginHost>,
     active: Mutex<HashMap<String, ActiveRun>>,
+    app_handle: RwLock<Option<AppHandle>>,
 }
 
 impl JobScheduler {
     pub fn new(
         db: Arc<Database>,
         daemon: Arc<RcloneDaemon>,
+        sessions: Arc<SessionManager>,
         plugins: Arc<PluginHost>,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
             daemon,
+            sessions,
             plugins,
             active: Mutex::new(HashMap::new()),
+            app_handle: RwLock::new(None),
         })
+    }
+
+    pub async fn set_app_handle(&self, handle: AppHandle) {
+        let mut guard = self.app_handle.write().await;
+        *guard = Some(handle);
+    }
+
+    async fn emit_jobs_updated(&self) {
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("jobs:updated", serde_json::json!({}));
+        }
+    }
+
+    async fn send_os_notification(&self, title: &str, body: &str) {
+        let enabled = self
+            .db
+            .get_settings()
+            .map(|s| s.notifications_enabled)
+            .unwrap_or(true);
+        if !enabled {
+            return;
+        }
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.notification().builder().title(title).body(body).show();
+        }
     }
 
     pub async fn active_job_ids(&self) -> Vec<String> {
@@ -49,8 +83,43 @@ impl JobScheduler {
         map.contains_key(job_id)
     }
 
+    /// Ensures every enabled scheduled job has a valid future `next_run_at`
+    /// and disabled/manual jobs have `next_run_at = None`.
+    pub async fn reconcile_schedules(&self) {
+        let jobs = match self.db.list_jobs() {
+            Ok(j) => j,
+            Err(_) => return,
+        };
+        for job in jobs {
+            if !job.enabled || job.schedule_cron.trim().is_empty() {
+                if job.next_run_at.is_some() {
+                    let _ = self.db.set_job_next_run(&job.id, None);
+                }
+                continue;
+            }
+            let needs_recompute = match &job.next_run_at {
+                None => true,
+                Some(ts) => DateTime::parse_from_rfc3339(ts).is_err(),
+            };
+            if needs_recompute {
+                if let Some(next) = compute_next_run(&job.schedule_cron) {
+                    let _ = self.db.set_job_next_run(&job.id, Some(&next));
+                }
+            }
+        }
+    }
+
     /// Triggers a job immediately (manual or scheduled) and monitors it asynchronously.
     pub async fn trigger_job(self: &Arc<Self>, job: TransferJob) -> Result<String, String> {
+        self.trigger_job_attempt(job, 0).await
+    }
+
+    fn trigger_job_attempt<'a>(
+        self: &'a Arc<Self>,
+        job: TransferJob,
+        attempt: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
         {
             let map = self.active.lock().await;
             if map.contains_key(&job.id) {
@@ -65,9 +134,64 @@ impl JobScheduler {
             }
         }
 
-        let rcd_job_id = self.daemon.start_job(&job).await?;
-        let run_id = Uuid::new_v4().to_string();
         let now_str = Utc::now().to_rfc3339();
+        let next_run = if job.enabled {
+            compute_next_run(&job.schedule_cron)
+        } else {
+            None
+        };
+
+        // Pre-flight redundancy check: verify local source exists before spawning rclone
+        if (job.source_remote.trim().is_empty() || job.source_remote.eq_ignore_ascii_case("local"))
+            && !Path::new(&job.source_path).exists()
+        {
+            let err = format!("Source path does not exist: {}", job.source_path);
+            self.record_preflight_failure(&job, &now_str, next_run.as_deref(), &err)
+                .await;
+            return Err(err);
+        }
+
+        // On retry attempts, proactively refresh remote OAuth sessions before starting
+        if attempt > 0 {
+            if !job.source_remote.trim().is_empty()
+                && !job.source_remote.eq_ignore_ascii_case("local")
+            {
+                let _ = self.sessions.check_remote(&job.source_remote).await;
+            }
+            if !job.dest_remote.trim().is_empty() && !job.dest_remote.eq_ignore_ascii_case("local")
+            {
+                let _ = self.sessions.check_remote(&job.dest_remote).await;
+            }
+        }
+
+        // Check active plugins that influence transfer behavior
+        let use_smart_filters = self.plugins.is_enabled("smart-filters").await;
+        let use_bw_scheduler = self.plugins.is_enabled("bandwidth-scheduler").await;
+        let override_bw = if use_bw_scheduler && job.bw_limit.trim().is_empty() {
+            let hour = Local::now().hour();
+            if (9..18).contains(&hour) {
+                Some("10M")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let rcd_job_id = match self
+            .daemon
+            .start_job(&job, use_smart_filters, override_bw)
+            .await
+        {
+            Ok(id) => id,
+            Err(err) => {
+                self.record_preflight_failure(&job, &now_str, next_run.as_deref(), &err)
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let run_id = Uuid::new_v4().to_string();
 
         let run = TransferRun {
             id: run_id.clone(),
@@ -88,12 +212,14 @@ impl JobScheduler {
         };
 
         let _ = self.db.insert_run(&run);
-        let next_run = compute_next_run(&job.schedule_cron);
-        let _ = self.db.update_job_status(
+        let _ = self.db.record_job_outcome(
             &job.id,
             "running",
             Some(&now_str),
             next_run.as_deref(),
+            None,
+            false,
+            false,
         );
 
         {
@@ -109,6 +235,8 @@ impl JobScheduler {
             );
         }
 
+        self.emit_jobs_updated().await;
+
         self.plugins
             .dispatch_hook(
                 "on_job_start",
@@ -116,24 +244,64 @@ impl JobScheduler {
                     "jobId": job.id,
                     "jobName": job.name,
                     "runId": run_id,
-                    "mode": job.mode.as_str()
+                    "mode": job.mode.as_str(),
+                    "attempt": attempt + 1
                 }),
             )
             .await;
 
         // Spawn lightweight watcher for this specific job
         let scheduler = Arc::clone(self);
-        let job_id = job.id.clone();
-        let job_name = job.name.clone();
-        let schedule_cron = job.schedule_cron.clone();
-
         tokio::spawn(async move {
             scheduler
-                .watch_job_completion(job_id, job_name, schedule_cron, run_id, rcd_job_id)
+                .watch_job_completion(job, run_id, rcd_job_id, attempt)
                 .await;
         });
 
         Ok(run.id)
+        })
+    }
+
+    async fn record_preflight_failure(
+        &self,
+        job: &TransferJob,
+        now_str: &str,
+        next_run: Option<&str>,
+        err: &str,
+    ) {
+        let run = TransferRun {
+            id: Uuid::new_v4().to_string(),
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            mode: job.mode.as_str().to_string(),
+            source_label: job.source_fs(),
+            dest_label: job.dest_fs(),
+            status: "failed".into(),
+            bytes_transferred: 0,
+            files_transferred: 0,
+            avg_speed_bps: 0.0,
+            peak_speed_bps: 0.0,
+            duration_ms: 0,
+            error_message: Some(err.to_string()),
+            started_at: now_str.to_string(),
+            finished_at: Some(now_str.to_string()),
+        };
+        let _ = self.db.insert_run(&run);
+        let _ = self.db.record_job_outcome(
+            &job.id,
+            "failed",
+            Some(now_str),
+            next_run,
+            Some(err),
+            false,
+            true,
+        );
+        self.emit_jobs_updated().await;
+        self.send_os_notification(
+            &format!("Backup failed: {}", job.name),
+            err,
+        )
+        .await;
     }
 
     pub async fn stop_job(&self, job_id: &str) -> Result<(), String> {
@@ -154,7 +322,23 @@ impl JobScheduler {
                 duration_ms,
                 Some("Stopped by user"),
             );
-            let _ = self.db.update_job_status(job_id, "cancelled", None, None);
+            let next_run = self
+                .db
+                .get_job(job_id)
+                .ok()
+                .flatten()
+                .filter(|j| j.enabled)
+                .and_then(|j| compute_next_run(&j.schedule_cron));
+            let _ = self.db.record_job_outcome(
+                job_id,
+                "cancelled",
+                None,
+                next_run.as_deref(),
+                Some("Stopped by user"),
+                false,
+                false,
+            );
+            self.emit_jobs_updated().await;
             Ok(())
         } else {
             Err("Job is not currently running".into())
@@ -162,16 +346,23 @@ impl JobScheduler {
     }
 
     async fn watch_job_completion(
-        &self,
-        job_id: String,
-        job_name: String,
-        schedule_cron: String,
+        self: Arc<Self>,
+        job: TransferJob,
         run_id: String,
         rcd_job_id: u64,
+        attempt: u32,
     ) {
+        let job_id = job.id.clone();
+        let job_name = job.name.clone();
+        let schedule_cron = job.schedule_cron.clone();
+
         let mut last_bytes = 0u64;
         let mut last_files = 0u64;
         let mut peak_speed = 0.0f64;
+        let mut group_errors = 0u64;
+        let mut group_last_error: Option<String> = None;
+        let mut group_fatal_error = false;
+        let mut rpc_failures = 0u32;
 
         loop {
             tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -184,11 +375,20 @@ impl JobScheduler {
                 }
             }
 
-            if let Some((bytes, files, speed)) = self.daemon.group_stats(&job_id).await {
-                last_bytes = bytes;
-                last_files = files;
-                if speed > peak_speed {
-                    peak_speed = speed;
+            if let Some(gs) = self.daemon.group_stats(&job_id).await {
+                last_bytes = gs.bytes;
+                last_files = gs.transfers;
+                if gs.speed > peak_speed {
+                    peak_speed = gs.speed;
+                }
+                if gs.errors > group_errors {
+                    group_errors = gs.errors;
+                }
+                if gs.last_error.is_some() {
+                    group_last_error = gs.last_error;
+                }
+                if gs.fatal_error {
+                    group_fatal_error = true;
                 }
                 let mut map = self.active.lock().await;
                 if let Some(a) = map.get_mut(&job_id) {
@@ -198,20 +398,50 @@ impl JobScheduler {
 
             match self.daemon.job_status(rcd_job_id).await {
                 Ok(status) => {
+                    rpc_failures = 0;
                     let finished = status
                         .get("finished")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     if finished {
-                        let success = status
+                        // Do one final group_stats check to catch any last-second file errors
+                        if let Some(gs) = self.daemon.group_stats(&job_id).await {
+                            last_bytes = last_bytes.max(gs.bytes);
+                            last_files = last_files.max(gs.transfers);
+                            group_errors = group_errors.max(gs.errors);
+                            if gs.last_error.is_some() {
+                                group_last_error = gs.last_error;
+                            }
+                            if gs.fatal_error {
+                                group_fatal_error = true;
+                            }
+                        }
+
+                        let rpc_success = status
                             .get("success")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        let err_msg = status
+                        let rpc_err_msg = status
                             .get("error")
                             .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.trim().is_empty())
                             .map(|s| s.to_string());
+
+                        // Strict error detection: treat partial/file-level rclone errors as failures
+                        let success = rpc_success && group_errors == 0 && !group_fatal_error;
+                        let err_msg = if success {
+                            None
+                        } else {
+                            rpc_err_msg.or(group_last_error).or_else(|| {
+                                if group_errors > 0 {
+                                    Some(format!(
+                                        "Transfer finished with {group_errors} file error(s)"
+                                    ))
+                                } else {
+                                    Some("Transfer failed without a detailed error message".into())
+                                }
+                            })
+                        };
 
                         let started = {
                             let mut map = self.active.lock().await;
@@ -238,13 +468,33 @@ impl JobScheduler {
                             err_msg.as_deref(),
                         );
 
-                        let next_run = compute_next_run(&schedule_cron);
-                        let _ = self.db.update_job_status(
-                            &job_id,
-                            final_status,
-                            None,
-                            next_run.as_deref(),
-                        );
+                        let is_enabled = self
+                            .db
+                            .get_job(&job_id)
+                            .ok()
+                            .flatten()
+                            .map(|j| j.enabled)
+                            .unwrap_or(job.enabled);
+                        let next_run = if is_enabled {
+                            compute_next_run(&schedule_cron)
+                        } else {
+                            None
+                        };
+
+                        let consecutive_failures = self
+                            .db
+                            .record_job_outcome(
+                                &job_id,
+                                final_status,
+                                None,
+                                next_run.as_deref(),
+                                err_msg.as_deref(),
+                                success,
+                                !success,
+                            )
+                            .unwrap_or(0);
+
+                        self.emit_jobs_updated().await;
 
                         let hook_name = if success {
                             "on_job_complete"
@@ -261,15 +511,80 @@ impl JobScheduler {
                                     "status": final_status,
                                     "bytesTransferred": last_bytes,
                                     "filesTransferred": last_files,
+                                    "consecutiveFailures": consecutive_failures,
                                     "error": err_msg
                                 }),
                             )
                             .await;
+
+                        if success {
+                            self.send_os_notification(
+                                &format!("Backup passed: {job_name}"),
+                                &format!("Transferred {last_files} file(s) cleanly."),
+                            )
+                            .await;
+
+                            // Optional Plugin: Auto Post-Sync Checksum Audit
+                            if self.plugins.is_enabled("post-sync-verify").await {
+                                let sched = Arc::clone(&self);
+                                let verify_job = job.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(res) =
+                                        sched.daemon.verify_job_integrity(&verify_job).await
+                                    {
+                                        if !res.ok {
+                                            let msg = format!(
+                                                "Post-sync checksum audit found {} difference(s): {}",
+                                                res.differences, res.summary
+                                            );
+                                            sched
+                                                .send_os_notification(
+                                                    &format!("Integrity warning: {}", verify_job.name),
+                                                    &msg,
+                                                )
+                                                .await;
+                                            sched
+                                                .plugins
+                                                .dispatch_hook(
+                                                    "on_job_error",
+                                                    serde_json::json!({
+                                                        "jobId": verify_job.id,
+                                                        "jobName": verify_job.name,
+                                                        "status": "integrity_mismatch",
+                                                        "error": msg
+                                                    }),
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                        } else {
+                            let err_text = err_msg
+                                .clone()
+                                .unwrap_or_else(|| "Unknown transfer error".into());
+                            self.handle_failure_redundancy(
+                                &job,
+                                attempt,
+                                consecutive_failures,
+                                &err_text,
+                                next_run.as_deref(),
+                            )
+                            .await;
+                        }
                         return;
                     }
                 }
                 Err(_) => {
-                    // Daemon might have restarted; fail gracefully so watchdog/scheduler can retry next cycle
+                    rpc_failures += 1;
+                    // Tolerate transient daemon/RPC hiccups before declaring failure
+                    if rpc_failures == 2 {
+                        let _ = self.daemon.ensure_running().await;
+                    }
+                    if rpc_failures < 3 {
+                        continue;
+                    }
+
                     let started = {
                         let mut map = self.active.lock().await;
                         map.remove(&job_id).map(|a| a.started_at)
@@ -277,6 +592,7 @@ impl JobScheduler {
                     let duration_ms = started
                         .map(|s| s.elapsed().as_millis() as u64)
                         .unwrap_or(0);
+                    let err_text = "Lost connection to rclone daemon";
                     let _ = self.db.finish_run(
                         &run_id,
                         "failed",
@@ -285,16 +601,114 @@ impl JobScheduler {
                         0.0,
                         peak_speed,
                         duration_ms,
-                        Some("Lost connection to rclone daemon"),
+                        Some(err_text),
                     );
-                    let _ = self.db.update_job_status(&job_id, "failed", None, None);
+                    let next_run = if job.enabled {
+                        compute_next_run(&schedule_cron)
+                    } else {
+                        None
+                    };
+                    let consecutive_failures = self
+                        .db
+                        .record_job_outcome(
+                            &job_id,
+                            "failed",
+                            None,
+                            next_run.as_deref(),
+                            Some(err_text),
+                            false,
+                            true,
+                        )
+                        .unwrap_or(1);
+                    self.emit_jobs_updated().await;
+                    self.handle_failure_redundancy(
+                        &job,
+                        attempt,
+                        consecutive_failures,
+                        err_text,
+                        next_run.as_deref(),
+                    )
+                    .await;
                     return;
                 }
             }
         }
     }
 
-    /// Background tick called every 15s to check due scheduled jobs.
+    async fn handle_failure_redundancy(
+        self: &Arc<Self>,
+        job: &TransferJob,
+        attempt: u32,
+        consecutive_failures: u32,
+        err_text: &str,
+        next_run: Option<&str>,
+    ) {
+        let settings = self.db.get_settings().unwrap_or_default();
+        if attempt < settings.max_retries {
+            let base_delay = u64::from(settings.retry_delay_secs.clamp(10, 300));
+            let delay_secs = (base_delay.saturating_mul(1u64 << attempt.min(4))).min(600);
+            let retry_note = format!(
+                "{err_text} — retrying {}/{} in {delay_secs}s",
+                attempt + 1,
+                settings.max_retries
+            );
+            let _ = self.db.record_job_outcome(
+                &job.id,
+                "retrying",
+                None,
+                next_run,
+                Some(&retry_note),
+                false,
+                false,
+            );
+            self.emit_jobs_updated().await;
+
+            let sched = Arc::clone(self);
+            let job_id = job.id.clone();
+            let next_attempt = attempt + 1;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                let _ = sched.daemon.ensure_running().await;
+                if let Ok(Some(fresh_job)) = sched.db.get_job(&job_id) {
+                    if !sched.is_running(&job_id).await {
+                        let _ = sched.trigger_job_attempt(fresh_job, next_attempt).await;
+                    }
+                }
+            });
+            return;
+        }
+
+        // Retries exhausted — notify user clearly
+        self.send_os_notification(
+            &format!("Backup failed: {}", job.name),
+            err_text,
+        )
+        .await;
+
+        // Optional Plugin: Failure & Stale-Job Watchdog escalates repeated failures
+        if consecutive_failures >= 2 && self.plugins.is_enabled("stale-job-watchdog").await {
+            let alert = format!(
+                "{} has failed {} times in a row. Last error: {}",
+                job.name, consecutive_failures, err_text
+            );
+            self.send_os_notification("Watchdog Alert: Repeated Backup Failure", &alert)
+                .await;
+            self.plugins
+                .dispatch_hook(
+                    "on_watchdog_alert",
+                    serde_json::json!({
+                        "jobId": job.id,
+                        "jobName": job.name,
+                        "status": "watchdog_alert",
+                        "consecutiveFailures": consecutive_failures,
+                        "error": err_text
+                    }),
+                )
+                .await;
+        }
+    }
+
+    /// Background tick called every 5s to check due scheduled jobs.
     pub async fn tick_scheduled_jobs(self: &Arc<Self>) {
         let jobs = match self.db.list_jobs() {
             Ok(j) => j,
@@ -311,15 +725,18 @@ impl JobScheduler {
             }
 
             let is_due = match &job.next_run_at {
-                Some(ts) => DateTime::parse_from_rfc3339(ts)
-                    .map(|dt| dt.with_timezone(&Utc) <= now)
-                    .unwrap_or(false),
+                Some(ts) => match DateTime::parse_from_rfc3339(ts) {
+                    Ok(dt) => dt.with_timezone(&Utc) <= now,
+                    Err(_) => {
+                        if let Some(next) = compute_next_run(&job.schedule_cron) {
+                            let _ = self.db.set_job_next_run(&job.id, Some(&next));
+                        }
+                        false
+                    }
+                },
                 None => {
-                    // Compute and persist next_run_at if missing
                     if let Some(next) = compute_next_run(&job.schedule_cron) {
-                        let _ = self
-                            .db
-                            .update_job_status(&job.id, &job.last_status, None, Some(&next));
+                        let _ = self.db.set_job_next_run(&job.id, Some(&next));
                     }
                     false
                 }
@@ -332,21 +749,77 @@ impl JobScheduler {
     }
 }
 
-/// Normalizes 5-field standard cron (min hour dom mon dow) into 6-field (sec min hour dom mon dow)
-/// expected by the `cron` crate, and evaluates in the device's LOCAL timezone so "Daily (02:00)"
-/// runs at 02:00 local time rather than 02:00 UTC.
+/// Validates a cron expression (empty = manual-only) and returns its next local RFC3339 run time.
+pub fn validate_cron(expr: &str) -> Result<Option<String>, String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    compute_next_run(trimmed)
+        .map(Some)
+        .ok_or_else(|| format!("Invalid cron schedule expression: '{trimmed}'"))
+}
+
+/// Normalizes 5-field standard POSIX cron (`min hour dom mon dow`, where Sunday = 0 or 7)
+/// into the 6-field Quartz cron (`sec min hour dom mon dow`) expected by the `cron` crate,
+/// and evaluates in the device's LOCAL timezone so "Daily (02:00)" runs at 02:00 local time.
 pub fn compute_next_run(expr: &str) -> Option<String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let normalized = match trimmed.split_whitespace().count() {
-        5 => format!("0 {trimmed}"),
-        _ => trimmed.to_string(),
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let normalized = match parts.len() {
+        5 => {
+            let dow = convert_posix_dow(parts[4]);
+            format!("0 {} {} {} {} {}", parts[0], parts[1], parts[2], parts[3], dow)
+        }
+        6 | 7 => trimmed.to_string(),
+        _ => return None,
     };
     let schedule = Schedule::from_str(&normalized).ok()?;
     schedule
         .upcoming(Local)
         .next()
         .map(|dt| dt.to_rfc3339())
+}
+
+/// Converts POSIX day-of-week tokens (0/7 = Sun, 1 = Mon .. 6 = Sat) into named weekdays
+/// so the Rust `cron` crate (which uses 1 = Sun .. 7 = Sat) evaluates them accurately.
+fn convert_posix_dow(field: &str) -> String {
+    if field == "*" || field == "?" || field.starts_with("*/") {
+        return field.to_string();
+    }
+    field
+        .split(',')
+        .map(|segment| {
+            let (base, step) = match segment.split_once('/') {
+                Some((b, s)) => (b, Some(s)),
+                None => (segment, None),
+            };
+            let converted_base = if let Some((start, end)) = base.split_once('-') {
+                format!("{}-{}", map_dow_atom(start), map_dow_atom(end))
+            } else {
+                map_dow_atom(base)
+            };
+            match step {
+                Some(s) => format!("{converted_base}/{s}"),
+                None => converted_base,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn map_dow_atom(atom: &str) -> String {
+    match atom.trim() {
+        "0" | "7" => "SUN".into(),
+        "1" => "MON".into(),
+        "2" => "TUE".into(),
+        "3" => "WED".into(),
+        "4" => "THU".into(),
+        "5" => "FRI".into(),
+        "6" => "SAT".into(),
+        other => other.to_string(),
+    }
 }

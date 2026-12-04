@@ -1,7 +1,14 @@
 import React, { useState } from "react";
 import {
+  AlertTriangle,
   ArrowRight,
+  ArrowUp,
+  CalendarClock,
+  Check,
+  Clock,
   Eye,
+  FileText,
+  Folder,
   FolderOpen,
   Pause,
   Pencil,
@@ -21,11 +28,12 @@ import type {
   CreateJobInput,
   DryRunResult,
   LiveStats,
+  LocalDirListing,
   ServiceRemote,
   TransferJob,
   TransferMode,
 } from "../types";
-import { formatBytes, formatSpeed, formatTimestamp } from "../utils/format";
+import { formatBytes, formatRelativeTime, formatSpeed, formatTimestamp } from "../utils/format";
 
 interface TransfersViewProps {
   jobs: TransferJob[];
@@ -33,6 +41,7 @@ interface TransfersViewProps {
   liveStats: LiveStats;
   loading: boolean;
   enabledPlugins: Set<string>;
+  platform?: string;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
@@ -66,6 +75,7 @@ export function TransfersView({
   liveStats,
   loading,
   enabledPlugins,
+  platform,
   onRefresh,
   onNotify,
 }: TransfersViewProps) {
@@ -73,6 +83,7 @@ export function TransfersView({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<CreateJobInput>(EMPTY_FORM);
+  const [customCronMode, setCustomCronMode] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
@@ -81,6 +92,15 @@ export function TransfersView({
     jobName: string;
     data: DryRunResult;
   } | null>(null);
+  const [browserState, setBrowserState] = useState<{
+    field: "sourcePath" | "destPath";
+    allowFiles: boolean;
+    listing: LocalDirListing | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+
+  const isAndroid = platform === "android" || /android/i.test(navigator.userAgent);
 
   const hasDryRun = enabledPlugins.has("dry-run-preview");
   const hasIntegrity = enabledPlugins.has("integrity-verifier");
@@ -91,6 +111,7 @@ export function TransfersView({
       ...EMPTY_FORM,
       destRemote: services[0]?.name ?? "local",
     });
+    setCustomCronMode(false);
     setError(null);
     setModalOpen(true);
   };
@@ -111,18 +132,87 @@ export function TransfersView({
       bwLimit: job.bwLimit,
       backupDir: job.backupDir,
     });
+    setCustomCronMode(
+      Boolean(job.scheduleCron) && !SCHEDULE_PRESETS.some((p) => p.value === job.scheduleCron)
+    );
     setError(null);
     setModalOpen(true);
   };
 
-  const handleBrowse = async (field: "sourcePath" | "destPath") => {
+  const openLocalBrowser = async (
+    field: "sourcePath" | "destPath",
+    allowFiles: boolean,
+    initialPath?: string
+  ) => {
+    setBrowserState({
+      field,
+      allowFiles,
+      listing: null,
+      loading: true,
+      error: null,
+    });
+    try {
+      const listing = await api.listLocalEntries(initialPath);
+      setBrowserState({
+        field,
+        allowFiles,
+        listing,
+        loading: false,
+        error: null,
+      });
+    } catch (err) {
+      setBrowserState({
+        field,
+        allowFiles,
+        listing: null,
+        loading: false,
+        error: String(err),
+      });
+    }
+  };
+
+  const navigateLocalBrowser = async (nextPath: string) => {
+    if (!browserState) return;
+    setBrowserState((prev) => (prev ? { ...prev, loading: true, error: null } : null));
+    try {
+      const listing = await api.listLocalEntries(nextPath);
+      setBrowserState((prev) => (prev ? { ...prev, listing, loading: false, error: null } : null));
+    } catch (err) {
+      setBrowserState((prev) =>
+        prev ? { ...prev, loading: false, error: String(err) } : null
+      );
+    }
+  };
+
+  const handleBrowseFolder = async (field: "sourcePath" | "destPath") => {
+    // On Android, native directory dialogs are unreliable or return opaque content:// URIs;
+    // open the built-in local browser directly so users can pick any folder or file cleanly.
+    if (isAndroid) {
+      await openLocalBrowser(field, field === "sourcePath");
+      return;
+    }
     try {
       const folder = await api.pickFolder();
       if (folder) {
         setForm((prev) => ({ ...prev, [field]: folder }));
       }
     } catch {
-      // Dialog cancelled or unsupported on platform
+      await openLocalBrowser(field, field === "sourcePath");
+    }
+  };
+
+  const handleBrowseFile = async (field: "sourcePath" | "destPath") => {
+    if (isAndroid) {
+      await openLocalBrowser(field, true);
+      return;
+    }
+    try {
+      const file = await api.pickFile();
+      if (file) {
+        setForm((prev) => ({ ...prev, [field]: file }));
+      }
+    } catch {
+      await openLocalBrowser(field, true);
     }
   };
 
@@ -220,6 +310,7 @@ export function TransfersView({
 
   const statusBadgeClass = (status: string) => {
     if (status === "running") return "badge badge-accent";
+    if (status === "retrying") return "badge badge-warning";
     if (status === "success") return "badge badge-success";
     if (status === "failed") return "badge badge-danger";
     if (status === "cancelled") return "badge badge-warning";
@@ -400,26 +491,82 @@ export function TransfersView({
                     <div
                       style={{
                         display: "flex",
-                        gap: 16,
+                        gap: 14,
                         marginTop: 8,
                         fontSize: 12,
                         color: "var(--text-muted)",
                         flexWrap: "wrap",
+                        alignItems: "center",
                       }}
                     >
-                      <span>
-                        {t.transfers.lastRun}: {formatTimestamp(job.lastRunAt, locale)}
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <Clock size={12} />
+                        {t.transfers.lastRun}:{" "}
+                        {job.lastRunAt
+                          ? `${formatTimestamp(job.lastRunAt, locale)}${
+                              formatRelativeTime(job.lastRunAt, locale)
+                                ? ` (${formatRelativeTime(job.lastRunAt, locale)})`
+                                : ""
+                            }`
+                          : t.transfers.neverRan}
                       </span>
-                      {job.enabled && job.scheduleCron && (
-                        <span>
-                          {t.transfers.nextRun}: {formatTimestamp(job.nextRunAt, locale)}
-                        </span>
-                      )}
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          color:
+                            job.enabled && job.scheduleCron
+                              ? "var(--text-secondary)"
+                              : "var(--text-muted)",
+                        }}
+                      >
+                        <CalendarClock size={12} />
+                        {!job.scheduleCron
+                          ? t.transfers.scheduleManual
+                          : !job.enabled
+                            ? t.transfers.schedulePaused
+                            : `${t.transfers.nextRun}: ${formatTimestamp(job.nextRunAt, locale)}${
+                                formatRelativeTime(job.nextRunAt, locale)
+                                  ? ` (${formatRelativeTime(job.nextRunAt, locale)})`
+                                  : ""
+                              }`}
+                      </span>
                       <span>
                         {job.transfers}× {t.transfers.threads}
                       </span>
                       {job.bwLimit && <span>{job.bwLimit}</span>}
                     </div>
+
+                    {job.lastError && (job.lastStatus === "failed" || job.lastStatus === "retrying") && (
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          marginTop: 8,
+                          padding: "6px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background:
+                            job.lastStatus === "retrying"
+                              ? "var(--warning-soft)"
+                              : "var(--danger-soft)",
+                          color:
+                            job.lastStatus === "retrying"
+                              ? "var(--warning)"
+                              : "var(--danger)",
+                          fontSize: 12,
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+                        <span>
+                          {job.lastError}
+                          {job.consecutiveFailures >= 2 &&
+                            ` (${job.consecutiveFailures} ${t.transfers.failedStreak})`}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -554,14 +701,24 @@ export function TransfersView({
                       onChange={(e) => setForm({ ...form, sourcePath: e.target.value })}
                     />
                     {form.sourceRemote === "local" && (
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        onClick={() => handleBrowse("sourcePath")}
-                        title={t.transfers.browse}
-                      >
-                        <FolderOpen size={15} />
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => handleBrowseFile("sourcePath")}
+                          title={t.transfers.browseFile}
+                        >
+                          <FileText size={15} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => handleBrowseFolder("sourcePath")}
+                          title={t.transfers.browse}
+                        >
+                          <FolderOpen size={15} />
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -596,7 +753,7 @@ export function TransfersView({
                       <button
                         type="button"
                         className="icon-btn"
-                        onClick={() => handleBrowse("destPath")}
+                        onClick={() => handleBrowseFolder("destPath")}
                         title={t.transfers.browse}
                       >
                         <FolderOpen size={15} />
@@ -633,12 +790,19 @@ export function TransfersView({
                   <select
                     className="select"
                     value={
+                      !customCronMode &&
                       SCHEDULE_PRESETS.some((p) => p.value === form.scheduleCron)
                         ? form.scheduleCron
                         : "__custom__"
                     }
                     onChange={(e) => {
-                      if (e.target.value !== "__custom__") {
+                      if (e.target.value === "__custom__") {
+                        setCustomCronMode(true);
+                        if (!form.scheduleCron) {
+                          setForm({ ...form, scheduleCron: "*/30 * * * *" });
+                        }
+                      } else {
+                        setCustomCronMode(false);
                         setForm({ ...form, scheduleCron: e.target.value });
                       }
                     }}
@@ -651,6 +815,19 @@ export function TransfersView({
                     <option value="__custom__">{t.transfers.scheduleCustom}</option>
                   </select>
                 </div>
+
+                {customCronMode && (
+                  <div className="field full">
+                    <label>{t.transfers.customCronLabel}</label>
+                    <input
+                      className="input"
+                      required
+                      placeholder={t.transfers.customCronPlaceholder}
+                      value={form.scheduleCron}
+                      onChange={(e) => setForm({ ...form, scheduleCron: e.target.value })}
+                    />
+                  </div>
+                )}
 
                 <div className="field">
                   <label className="label-with-hint">
@@ -723,6 +900,195 @@ export function TransfersView({
           </div>
         </div>
       )}
+      {/* Cross-Platform Local File & Folder Browser Modal (Android & Desktop) */}
+      {browserState && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 120 }}
+          onClick={() => setBrowserState(null)}
+        >
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title">
+                {browserState.allowFiles
+                  ? t.transfers.browserTitle
+                  : t.transfers.browserFolderTitle}
+              </h2>
+              <button className="icon-btn" onClick={() => setBrowserState(null)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <ErrorCard
+              error={browserState.error}
+              onDismiss={() =>
+                setBrowserState((prev) => (prev ? { ...prev, error: null } : null))
+              }
+            />
+
+            {browserState.listing?.roots && browserState.listing.roots.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  gap: 6,
+                  flexWrap: "wrap",
+                  marginBottom: 10,
+                }}
+              >
+                {browserState.listing.roots.map((root) => (
+                  <button
+                    key={root.path}
+                    type="button"
+                    className={`btn btn-sm ${
+                      browserState.listing?.currentPath === root.path ? "btn-primary" : ""
+                    }`}
+                    onClick={() => navigateLocalBrowser(root.path)}
+                  >
+                    {root.name}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                marginBottom: 10,
+              }}
+            >
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!browserState.listing?.parentPath || browserState.loading}
+                onClick={() =>
+                  browserState.listing?.parentPath &&
+                  navigateLocalBrowser(browserState.listing.parentPath)
+                }
+                title={t.transfers.parentFolder}
+              >
+                <ArrowUp size={14} />
+                {t.transfers.parentFolder}
+              </button>
+              <code
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  fontSize: 12,
+                  color: "var(--text-secondary)",
+                }}
+                title={browserState.listing?.currentPath ?? ""}
+              >
+                {browserState.listing?.currentPath ?? "…"}
+              </code>
+            </div>
+
+            <div
+              style={{
+                maxHeight: 300,
+                overflowY: "auto",
+                border: "1px solid var(--border-color)",
+                borderRadius: "var(--radius-sm)",
+                background: "var(--bg-app)",
+                padding: 6,
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+              }}
+            >
+              {browserState.loading ? (
+                <div style={{ padding: 16, textAlign: "center", color: "var(--text-muted)" }}>
+                  {t.common.loading}
+                </div>
+              ) : !browserState.listing || browserState.listing.entries.length === 0 ? (
+                <div style={{ padding: 16, textAlign: "center", color: "var(--text-muted)" }}>
+                  {t.transfers.emptyFolder}
+                </div>
+              ) : (
+                browserState.listing.entries
+                  .filter((e) => e.isDir || browserState.allowFiles)
+                  .map((entry) => (
+                    <button
+                      key={entry.path}
+                      type="button"
+                      className="menu-item"
+                      style={{ justifyContent: "space-between" }}
+                      onClick={() => {
+                        if (entry.isDir) {
+                          navigateLocalBrowser(entry.path);
+                        } else {
+                          setForm((prev) => ({
+                            ...prev,
+                            [browserState.field]: entry.path,
+                          }));
+                          setBrowserState(null);
+                        }
+                      }}
+                    >
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 8,
+                          minWidth: 0,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {entry.isDir ? (
+                          <Folder size={15} style={{ flexShrink: 0, color: "var(--accent)" }} />
+                        ) : (
+                          <FileText size={15} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                        )}
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {entry.name}
+                        </span>
+                      </span>
+                      {!entry.isDir && (
+                        <span style={{ fontSize: 11.5, color: "var(--text-muted)", flexShrink: 0 }}>
+                          {formatBytes(entry.size)}
+                        </span>
+                      )}
+                    </button>
+                  ))
+              )}
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setBrowserState(null)}
+              >
+                {t.transfers.cancel}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!browserState.listing?.currentPath}
+                onClick={() => {
+                  if (browserState.listing?.currentPath) {
+                    setForm((prev) => ({
+                      ...prev,
+                      [browserState.field]: browserState.listing!.currentPath,
+                    }));
+                    setBrowserState(null);
+                  }
+                }}
+              >
+                <Check size={14} />
+                {t.transfers.selectThisFolder}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Dry-Run Preview Modal */}
       {previewResult && (
         <div className="modal-backdrop" onClick={() => setPreviewResult(null)}>

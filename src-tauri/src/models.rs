@@ -58,6 +58,10 @@ pub struct TransferJob {
     pub last_run_at: Option<String>,
     pub next_run_at: Option<String>,
     pub last_status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
     pub created_at: String,
 }
 
@@ -216,7 +220,7 @@ pub struct AnalyticsSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub theme: String,        // "system" | "light" | "dark"
     pub language: String,     // "en" | "ar" | "es"
@@ -230,6 +234,9 @@ pub struct AppSettings {
     pub notifications_enabled: bool,
     pub oauth_broker_url: String,
     pub pause_on_metered: bool,
+    pub auto_update: bool,
+    pub max_retries: u32,
+    pub retry_delay_secs: u32,
 }
 
 impl Default for AppSettings {
@@ -247,6 +254,9 @@ impl Default for AppSettings {
             notifications_enabled: true,
             oauth_broker_url: String::new(),
             pause_on_metered: false,
+            auto_update: true,
+            max_retries: 2,
+            retry_delay_secs: 30,
         }
     }
 }
@@ -339,6 +349,38 @@ pub struct UpdateInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UpdateProgress {
+    pub stage: String, // "idle" | "checking" | "available" | "downloading" | "waiting_for_jobs" | "installing" | "restarting" | "up_to_date" | "error"
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+    pub message: Option<String>,
+    pub release_url: Option<String>,
+    pub download_url: Option<String>,
+    pub release_notes: Option<String>,
+}
+
+impl Default for UpdateProgress {
+    fn default() -> Self {
+        Self {
+            stage: "idle".into(),
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            latest_version: None,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            percent: 0.0,
+            message: None,
+            release_url: None,
+            download_url: None,
+            release_notes: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DaemonStatus {
     pub online: bool,
     pub rclone_version: Option<String>,
@@ -346,4 +388,22 @@ pub struct DaemonStatus {
     pub uptime_seconds: u64,
     pub restart_count: u32,
     pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDirListing {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub roots: Vec<LocalEntry>,
+    pub entries: Vec<LocalEntry>,
 }

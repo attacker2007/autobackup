@@ -17,6 +17,8 @@ export interface TransferJob {
   lastRunAt: string | null;
   nextRunAt: string | null;
   lastStatus: string;
+  lastError: string | null;
+  consecutiveFailures: number;
   createdAt: string;
 }
 
@@ -135,6 +137,9 @@ export interface AppSettings {
   notificationsEnabled: boolean;
   oauthBrokerUrl: string;
   pauseOnMetered: boolean;
+  autoUpdate: boolean;
+  maxRetries: number;
+  retryDelaySecs: number;
 }
 
 export interface PluginManifest {
@@ -205,6 +210,28 @@ export interface UpdateInfo {
   releaseNotes: string;
 }
 
+export interface UpdateProgress {
+  stage:
+    | "idle"
+    | "checking"
+    | "available"
+    | "downloading"
+    | "waiting_for_jobs"
+    | "installing"
+    | "restarting"
+    | "up_to_date"
+    | "error";
+  currentVersion: string;
+  latestVersion: string | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string | null;
+  releaseUrl: string | null;
+  downloadUrl: string | null;
+  releaseNotes: string | null;
+}
+
 export interface DaemonStatus {
   online: boolean;
   rcloneVersion: string | null;
@@ -212,4 +239,18 @@ export interface DaemonStatus {
   uptimeSeconds: number;
   restartCount: number;
   platform: string;
+}
+
+export interface LocalEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+}
+
+export interface LocalDirListing {
+  currentPath: string;
+  parentPath: string | null;
+  roots: LocalEntry[];
+  entries: LocalEntry[];
 }

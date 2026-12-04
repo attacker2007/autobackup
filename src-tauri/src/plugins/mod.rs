@@ -61,6 +61,14 @@ impl PluginHost {
         self.manifests.read().await.clone()
     }
 
+    pub async fn is_enabled(&self, plugin_id: &str) -> bool {
+        self.manifests
+            .read()
+            .await
+            .iter()
+            .any(|p| p.id == plugin_id && p.enabled)
+    }
+
     pub async fn catalog(&self) -> Vec<CatalogPlugin> {
         let installed = self.manifests.read().await;
         let defs: &[(&str, &str, &str, &str, &[&str])] = &[
@@ -104,7 +112,42 @@ impl PluginHost {
                 "Webhook Alerts (Discord / Slack / ntfy)",
                 "Send real-time HTTP notifications when background jobs complete or fail.",
                 "Automation",
+                &["on_job_complete", "on_job_error", "on_watchdog_alert"],
+            ),
+            (
+                "post-sync-verify",
+                "Auto Post-Sync Checksum Audit",
+                "Automatically runs checksum verification after every completed sync or move job and alerts if files mismatch.",
+                "Safety",
                 &["on_job_complete", "on_job_error"],
+            ),
+            (
+                "stale-job-watchdog",
+                "Failure & Stale-Job Watchdog",
+                "Detects consecutive job failures (2+ in a row) and escalates urgent desktop and webhook alerts.",
+                "Reliability",
+                &["on_job_error", "on_watchdog_alert"],
+            ),
+            (
+                "smart-filters",
+                "Smart Exclusion Filters",
+                "Automatically skips OS junk, temp files, and build caches (node_modules, .DS_Store, Thumbs.db, *.tmp) to save bandwidth.",
+                "Productivity",
+                &["on_job_start"],
+            ),
+            (
+                "bandwidth-scheduler",
+                "Off-Peak Bandwidth Scheduler",
+                "Caps background transfer speed to 10 MB/s during daytime work hours (09:00–18:00) and unlocks full speed overnight.",
+                "Performance",
+                &["on_job_start"],
+            ),
+            (
+                "retention-pruner",
+                "Versioned Snapshot Retention",
+                "Automatically prunes old dated snapshot folders inside your versioned backup directory so cloud storage stays tidy.",
+                "Storage",
+                &["on_job_complete"],
             ),
         ];
 

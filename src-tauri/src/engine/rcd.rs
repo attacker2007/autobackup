@@ -18,6 +18,16 @@ use tokio::sync::Mutex;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+#[derive(Debug, Clone, Default)]
+pub struct GroupStats {
+    pub bytes: u64,
+    pub transfers: u64,
+    pub speed: f64,
+    pub errors: u64,
+    pub last_error: Option<String>,
+    pub fatal_error: bool,
+}
+
 struct DaemonInner {
     child: Option<Child>,
     port: u16,
@@ -87,6 +97,7 @@ impl RcloneDaemon {
         );
 
         let mut cmd = Command::new(&self.binary_path);
+        apply_rclone_env(&mut cmd, &self.config_path);
         cmd.arg("rcd")
             .arg("--rc-addr")
             .arg(format!("127.0.0.1:{port}"))
@@ -332,6 +343,7 @@ impl RcloneDaemon {
     /// Starts an interactive OAuth token generation via `rclone authorize <provider>`
     pub async fn authorize_oauth(&self, provider_type: &str) -> Result<String, String> {
         let mut cmd = Command::new(&self.binary_path);
+        apply_rclone_env(&mut cmd, &self.config_path);
         cmd.arg("authorize")
             .arg(provider_type.trim())
             .stdin(Stdio::null())
@@ -404,6 +416,7 @@ impl RcloneDaemon {
             }
         }
 
+        backup_conf_file(&self.config_path);
         std::fs::write(&self.config_path, merged)
             .map_err(|e| format!("Failed to write merged rclone.conf: {e}"))?;
         Ok(imported_count)
@@ -411,14 +424,26 @@ impl RcloneDaemon {
 
     // ── Transfers & Live Stats ────────────────────────────────────────────────
 
-    pub async fn start_job(&self, job: &TransferJob) -> Result<u64, String> {
+    pub async fn start_job(
+        &self,
+        job: &TransferJob,
+        use_smart_filters: bool,
+        override_bw_limit: Option<&str>,
+    ) -> Result<u64, String> {
         self.ensure_running().await?;
         let mut config_override = json!({
             "Transfers": job.transfers,
             "Checkers": job.checkers,
         });
-        if !job.bw_limit.trim().is_empty() {
-            config_override["BwLimit"] = json!(job.bw_limit.trim());
+        let effective_bw = override_bw_limit
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let b = job.bw_limit.trim();
+                if b.is_empty() { None } else { Some(b) }
+            });
+        if let Some(bw) = effective_bw {
+            config_override["BwLimit"] = json!(bw);
         }
         if !job.backup_dir.trim().is_empty() {
             let stamp = chrono::Utc::now().format("%Y-%m-%d_%H%M").to_string();
@@ -433,13 +458,68 @@ impl RcloneDaemon {
             config_override["BackupDir"] = json!(full_backup_dir);
         }
 
-        let payload = json!({
-            "srcFs": job.source_fs(),
+        let is_local_source = job.source_remote.trim().is_empty()
+            || job.source_remote.eq_ignore_ascii_case("local");
+        let normalized_src = if is_local_source {
+            normalize_local_path(&job.source_path)
+        } else {
+            job.source_path.clone()
+        };
+
+        // Support syncing/copying/moving a single local file via operations/copyfile or operations/movefile
+        // (rclone's sync/* endpoints require a directory and fail with HTTP 500 on a single file)
+        if is_local_source && Path::new(&normalized_src).is_file() {
+            let src_path = Path::new(&normalized_src);
+            let parent = src_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ".".into());
+            let file_name = src_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .ok_or_else(|| "Invalid source file name".to_string())?;
+
+            let endpoint = match job.mode {
+                crate::models::TransferMode::Move => "operations/movefile",
+                _ => "operations/copyfile",
+            };
+            let payload = json!({
+                "srcFs": parent,
+                "srcRemote": file_name,
+                "dstFs": job.dest_fs(),
+                "dstRemote": file_name,
+                "_async": true,
+                "_group": format!("job/{}", job.id),
+                "_config": config_override
+            });
+            let res = self.rpc(endpoint, payload).await?;
+            return res
+                .get("jobid")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| "rclone did not return a jobid".into());
+        }
+
+        let mut payload = json!({
+            "srcFs": if is_local_source { normalized_src } else { job.source_fs() },
             "dstFs": job.dest_fs(),
             "_async": true,
             "_group": format!("job/{}", job.id),
             "_config": config_override
         });
+
+        if use_smart_filters {
+            payload["_filter"] = json!({
+                "ExcludeRule": [
+                    "node_modules/**",
+                    ".DS_Store",
+                    "Thumbs.db",
+                    "desktop.ini",
+                    "*.tmp",
+                    "~$*"
+                ]
+            });
+        }
 
         let res = self.rpc(job.mode.rcd_endpoint(), payload).await?;
         res.get("jobid")
@@ -447,9 +527,78 @@ impl RcloneDaemon {
             .ok_or_else(|| "rclone did not return a jobid".into())
     }
 
+    /// Verifies that a cloud remote exists and (when path is non-empty and daemon is online)
+    /// that the specified remote path/file exists before establishing a transfer job.
+    pub async fn check_remote_path_exists(&self, remote: &str, path: &str) -> Result<(), String> {
+        let clean_remote = remote.trim().trim_end_matches(':');
+        let remotes = self.list_remotes().await?;
+        if !remotes.iter().any(|(name, _)| name == clean_remote) {
+            return Err(format!(
+                "Source service '{clean_remote}' is not connected. Add it in Services first."
+            ));
+        }
+
+        let clean_path = path.trim().trim_start_matches('/');
+        if clean_path.is_empty() {
+            return Ok(());
+        }
+
+        if self.ensure_running().await.is_ok() {
+            let stat_res = self
+                .rpc(
+                    "operations/stat",
+                    json!({
+                        "fs": format!("{clean_remote}:"),
+                        "remote": clean_path
+                    }),
+                )
+                .await;
+
+            match stat_res {
+                Ok(val) => {
+                    if val.get("item").map(|v| v.is_null()).unwrap_or(true) {
+                        return Err(format!(
+                            "Source path '{clean_remote}:{clean_path}' does not exist."
+                        ));
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    let lower = err.to_lowercase();
+                    if lower.contains("not found") || lower.contains("doesn't exist") {
+                        return Err(format!(
+                            "Source path '{clean_remote}:{clean_path}' does not exist."
+                        ));
+                    }
+                    // Fallback: check via operations/list if backend doesn't support stat
+                    if let Err(list_err) = self
+                        .rpc(
+                            "operations/list",
+                            json!({
+                                "fs": format!("{clean_remote}:"),
+                                "remote": clean_path,
+                                "opt": { "noModTime": true, "noMimeType": true }
+                            }),
+                        )
+                        .await
+                    {
+                        let l_lower = list_err.to_lowercase();
+                        if l_lower.contains("not found") || l_lower.contains("doesn't exist") {
+                            return Err(format!(
+                                "Source path '{clean_remote}:{clean_path}' does not exist."
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Previews what a copy/sync/move job will transfer or delete without modifying any files.
     pub async fn dry_run_job(&self, job: &TransferJob) -> Result<DryRunResult, String> {
         let mut cmd = Command::new(&self.binary_path);
+        apply_rclone_env(&mut cmd, &self.config_path);
         cmd.arg(job.mode.as_str())
             .arg(job.source_fs())
             .arg(job.dest_fs())
@@ -502,6 +651,7 @@ impl RcloneDaemon {
     /// Verifies remote integrity against source using `rclone check --one-way`.
     pub async fn verify_job_integrity(&self, job: &TransferJob) -> Result<IntegrityResult, String> {
         let mut cmd = Command::new(&self.binary_path);
+        apply_rclone_env(&mut cmd, &self.config_path);
         cmd.arg("check")
             .arg(job.source_fs())
             .arg(job.dest_fs())
@@ -585,6 +735,7 @@ impl RcloneDaemon {
     /// Uploads or downloads a single file via `rclone copyto` (used by encrypted cloud-config-sync plugin).
     pub async fn copy_single_file(&self, src: &str, dst: &str) -> Result<(), String> {
         let mut cmd = Command::new(&self.binary_path);
+        apply_rclone_env(&mut cmd, &self.config_path);
         cmd.arg("copyto")
             .arg(src)
             .arg(dst)
@@ -614,6 +765,7 @@ impl RcloneDaemon {
 
     async fn obscure_secret(&self, plain: &str) -> Result<String, String> {
         let mut cmd = Command::new(&self.binary_path);
+        apply_rclone_env(&mut cmd, &self.config_path);
         cmd.arg("obscure")
             .arg(plain)
             .stdin(Stdio::null())
@@ -701,7 +853,7 @@ impl RcloneDaemon {
         }
     }
 
-    pub async fn group_stats(&self, job_id: &str) -> Option<(u64, u64, f64)> {
+    pub async fn group_stats(&self, job_id: &str) -> Option<GroupStats> {
         let res = self
             .rpc("core/stats", json!({ "group": format!("job/{job_id}") }))
             .await
@@ -709,7 +861,24 @@ impl RcloneDaemon {
         let bytes = res.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
         let transfers = res.get("transfers").and_then(|v| v.as_u64()).unwrap_or(0);
         let speed = res.get("speed").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        Some((bytes, transfers, speed))
+        let errors = res.get("errors").and_then(|v| v.as_u64()).unwrap_or(0);
+        let last_error = res
+            .get("lastError")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string());
+        let fatal_error = res
+            .get("fatalError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Some(GroupStats {
+            bytes,
+            transfers,
+            speed,
+            errors,
+            last_error,
+            fatal_error,
+        })
     }
 }
 
@@ -762,6 +931,13 @@ fn parse_remotes_from_ini(path: &Path) -> Vec<(String, String)> {
     remotes
 }
 
+fn backup_conf_file(path: &Path) {
+    if path.is_file() {
+        let bak = path.with_extension("conf.bak");
+        let _ = std::fs::copy(path, bak);
+    }
+}
+
 fn write_remote_to_ini(
     path: &Path,
     name: &str,
@@ -771,6 +947,7 @@ fn write_remote_to_ini(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    backup_conf_file(path);
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let mut out = remove_ini_section(&existing, name);
     if !out.is_empty() && !out.ends_with('\n') {
@@ -786,6 +963,7 @@ fn write_remote_to_ini(
 }
 
 fn delete_remote_from_ini(path: &Path, name: &str) -> Result<(), String> {
+    backup_conf_file(path);
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let updated = remove_ini_section(&existing, name);
     std::fs::write(path, updated).map_err(|e| format!("Failed to update rclone.conf: {e}"))
@@ -878,4 +1056,79 @@ fn resolve_rclone_binary(resource_dir: Option<&Path>) -> PathBuf {
     } else {
         "rclone"
     })
+}
+
+/// Configures writable temp/cache/home dirs and Android native DNS + TLS CA certs for rclone.
+fn apply_rclone_env(cmd: &mut Command, config_path: &Path) {
+    if let Some(base) = config_path.parent() {
+        let tmp_dir = base.join("tmp");
+        let cache_dir = base.join("cache");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&cache_dir);
+        cmd.env("TMPDIR", &tmp_dir)
+            .env("HOME", base)
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("XDG_CONFIG_HOME", base);
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        // Use Android's native Bionic DNS resolver and system CA store
+        cmd.env("GODEBUG", "netdns=cgo");
+        let cert_dir = if Path::new("/apex/com.android.conscrypt/cacerts").is_dir() {
+            "/apex/com.android.conscrypt/cacerts"
+        } else {
+            "/system/etc/security/cacerts"
+        };
+        cmd.env("SSL_CERT_DIR", cert_dir);
+    }
+}
+
+/// Normalizes local filesystem paths across Windows, macOS, and Android.
+/// Decodes Android `content://com.android.externalstorage.documents/.../primary%3A...` URIs
+/// into real `/storage/emulated/0/...` paths that rclone can read directly.
+pub fn normalize_local_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        return percent_decode(rest);
+    }
+    if trimmed.starts_with("content://") {
+        let decoded = percent_decode(trimmed);
+        if let Some(idx) = decoded.find("primary:") {
+            let rel = decoded[idx + "primary:".len()..].trim_start_matches('/');
+            return if rel.is_empty() {
+                "/storage/emulated/0".into()
+            } else {
+                format!("/storage/emulated/0/{rel}")
+            };
+        }
+    }
+    trimmed.to_string()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }

@@ -2,9 +2,11 @@
 mod tests {
     use crate::db::Database;
     use crate::engine::pairing::{export_pairing_bundle, import_pairing_bundle};
+    use crate::engine::rcd::normalize_local_path;
     use crate::models::{CreateJobInput, TransferMode, TransferRun};
     use crate::plugins::PluginHost;
-    use crate::scheduler::compute_next_run;
+    use crate::scheduler::{compute_next_run, validate_cron};
+    use crate::updater::is_newer_semver;
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -78,11 +80,121 @@ mod tests {
 
     #[test]
     fn local_cron_schedule_computes_future_time() {
-        let next = compute_next_run("0 2 * * *");
-        assert!(next.is_some());
-        let dt = chrono::DateTime::parse_from_rfc3339(&next.unwrap()).unwrap();
-        assert!(dt.with_timezone(&chrono::Utc) > chrono::Utc::now());
+        for expr in [
+            "*/15 * * * *",
+            "0 * * * *",
+            "0 2 * * *",
+            "0 3 * * 0",
+            "0 3 * * 7",
+            "0 9 * * 1-5",
+            "0 9 * * 0,6",
+        ] {
+            let next = compute_next_run(expr);
+            assert!(next.is_some(), "Expected valid next run for '{expr}'");
+            let dt = chrono::DateTime::parse_from_rfc3339(&next.unwrap()).unwrap();
+            assert!(dt.with_timezone(&chrono::Utc) > chrono::Utc::now());
+        }
         assert!(compute_next_run("").is_none());
+        assert!(validate_cron("not a cron").is_err());
+        assert!(validate_cron("").unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupted_run_recovery_and_failure_tracking() {
+        let dir = temp_dir("recovery");
+        let db_path = dir.join("autobackup_v3.db");
+        let db = Database::open(&db_path).expect("DB should open");
+
+        let job = db
+            .create_job(
+                CreateJobInput {
+                    name: "Nightly Docs".into(),
+                    source_remote: "local".into(),
+                    source_path: "/tmp/docs".into(),
+                    dest_remote: "gdrive".into(),
+                    dest_path: "Docs".into(),
+                    mode: TransferMode::Copy,
+                    schedule_cron: "0 3 * * 0".into(),
+                    enabled: true,
+                    transfers: Some(4),
+                    checkers: Some(8),
+                    bw_limit: None,
+                    backup_dir: None,
+                },
+                compute_next_run("0 3 * * 0"),
+            )
+            .unwrap();
+
+        let running = TransferRun {
+            id: Uuid::new_v4().to_string(),
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            mode: "copy".into(),
+            source_label: "/tmp/docs".into(),
+            dest_label: "gdrive:Docs".into(),
+            status: "running".into(),
+            bytes_transferred: 0,
+            files_transferred: 0,
+            avg_speed_bps: 0.0,
+            peak_speed_bps: 0.0,
+            duration_ms: 0,
+            error_message: None,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: None,
+        };
+        db.insert_run(&running).unwrap();
+        db.update_job_status(&job.id, "running", None, None).unwrap();
+
+        let recovered = db.recover_interrupted_runs().unwrap();
+        assert_eq!(recovered, 1);
+        let runs = db.list_runs(10).unwrap();
+        assert_eq!(runs[0].status, "failed");
+        assert!(runs[0].error_message.as_deref().unwrap().contains("Interrupted"));
+
+        // Consecutive failure increment & reset
+        let c1 = db
+            .record_job_outcome(&job.id, "failed", None, None, Some("Network timeout"), false, true)
+            .unwrap();
+        let c2 = db
+            .record_job_outcome(&job.id, "failed", None, None, Some("Network timeout"), false, true)
+            .unwrap();
+        assert_eq!(c1, 1);
+        assert_eq!(c2, 2);
+        let c3 = db
+            .record_job_outcome(&job.id, "success", None, None, None, true, false)
+            .unwrap();
+        assert_eq!(c3, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semver_update_comparison() {
+        assert!(is_newer_semver("3.0.4", "3.0.3"));
+        assert!(is_newer_semver("3.1.0", "3.0.9"));
+        assert!(is_newer_semver("4.0.0", "3.9.9"));
+        assert!(!is_newer_semver("3.0.3", "3.0.3"));
+        assert!(!is_newer_semver("3.0.2", "3.0.3"));
+    }
+
+    #[test]
+    fn android_content_uri_normalization() {
+        assert_eq!(
+            normalize_local_path(
+                "content://com.android.externalstorage.documents/document/primary%3ADownload%2FMy%20File.pdf"
+            ),
+            "/storage/emulated/0/Download/My File.pdf"
+        );
+        assert_eq!(
+            normalize_local_path(
+                "content://com.android.externalstorage.documents/tree/primary%3ADCIM%2FCamera"
+            ),
+            "/storage/emulated/0/DCIM/Camera"
+        );
+        assert_eq!(
+            normalize_local_path("file:///storage/emulated/0/Documents/notes.txt"),
+            "/storage/emulated/0/Documents/notes.txt"
+        );
     }
 
     #[test]
@@ -123,6 +235,11 @@ mod tests {
 
         let catalog = host.catalog().await;
         assert!(catalog.iter().any(|p| p.id == "cloud-config-sync"));
+        assert!(catalog.iter().any(|p| p.id == "post-sync-verify"));
+        assert!(catalog.iter().any(|p| p.id == "stale-job-watchdog"));
+        assert!(catalog.iter().any(|p| p.id == "smart-filters"));
+        assert!(catalog.iter().any(|p| p.id == "bandwidth-scheduler"));
+        assert!(catalog.iter().any(|p| p.id == "retention-pruner"));
         assert!(catalog.iter().all(|p| !p.installed));
 
         let installed = host.install_catalog_plugin("cloud-config-sync").await.unwrap();
