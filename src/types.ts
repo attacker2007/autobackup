@@ -254,3 +254,13 @@ export interface LocalDirListing {
   roots: LocalEntry[];
   entries: LocalEntry[];
 }
+
+export interface JobPreflightEvent {
+  jobId: string;
+  jobName: string;
+  status: "starting" | "up_to_date" | "insufficient_space";
+  filesToTransfer: number;
+  bytesToTransfer: number;
+  deletes: number;
+  freeBytes: number | null;
+}

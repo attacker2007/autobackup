@@ -7,6 +7,7 @@ import {
   Download,
   ExternalLink,
   Lock,
+  Pencil,
   Plus,
   QrCode,
   RefreshCw,
@@ -122,6 +123,8 @@ export function ServicesView({
   const [saving, setSaving] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [checkingName, setCheckingName] = useState<string | null>(null);
+  const [renameTarget, setRenameTarget] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   // Encrypted Crypt Vault state
@@ -314,6 +317,24 @@ export function ServicesView({
     }
   };
 
+  const handleRenameSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renameTarget) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.renameService(renameTarget, renameValue.trim());
+      onNotify(`${t.services.renamed}: ${renameValue.trim()}`);
+      setRenameTarget(null);
+      setRenameValue("");
+      await onRefresh();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const healthBadge = (status: ServiceRemote["health"]["status"]) => {
     if (status === "healthy") return "badge badge-success";
     if (status === "refreshing") return "badge badge-accent";
@@ -487,6 +508,18 @@ export function ServicesView({
                     </button>
                     <button
                       className="icon-btn"
+                      onClick={() => {
+                        setError(null);
+                        setRenameTarget(svc.name);
+                        setRenameValue(svc.name);
+                      }}
+                      title={t.tooltips.renameService}
+                      aria-label={t.services.rename}
+                    >
+                      <Pencil size={14} />
+                    </button>
+                    <button
+                      className="icon-btn"
                       onClick={() => handleDelete(svc.name)}
                       title={t.tooltips.removeService}
                       aria-label={t.services.remove}
@@ -531,6 +564,49 @@ export function ServicesView({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Rename Service Modal */}
+      {renameTarget && (
+        <div className="modal-backdrop" onClick={() => setRenameTarget(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title">{t.services.renameTitle}</h2>
+              <button className="icon-btn" onClick={() => setRenameTarget(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <ErrorCard error={error} onDismiss={() => setError(null)} />
+            <form onSubmit={handleRenameSubmit}>
+              <div className="field">
+                <label>{t.services.newServiceName}</label>
+                <input
+                  className="input"
+                  required
+                  autoFocus
+                  value={renameValue}
+                  onChange={(e) => setRenameValue(e.target.value)}
+                />
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setRenameTarget(null)}
+                >
+                  {t.services.cancel}
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={saving || !renameValue.trim()}
+                >
+                  {saving ? t.common.loading : t.services.rename}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 

@@ -28,6 +28,13 @@ pub struct GroupStats {
     pub fatal_error: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TransferEstimate {
+    pub files_to_transfer: u64,
+    pub bytes_to_transfer: u64,
+    pub deletes: u64,
+}
+
 struct DaemonInner {
     child: Option<Child>,
     port: u16,
@@ -315,6 +322,28 @@ impl RcloneDaemon {
         delete_remote_from_ini(&self.config_path, clean_name)
     }
 
+    pub async fn rename_remote(&self, old_name: &str, new_name: &str) -> Result<(), String> {
+        let old_clean = old_name.trim().trim_end_matches(':');
+        let new_clean = new_name.trim().trim_end_matches(':');
+        if old_clean.is_empty() || new_clean.is_empty() {
+            return Err("Service name cannot be empty".into());
+        }
+        if old_clean == new_clean {
+            return Ok(());
+        }
+        if !new_clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return Err(
+                "Service name may only contain letters, numbers, '-', '_', and '.'".into(),
+            );
+        }
+
+        rename_remote_in_ini(&self.config_path, old_clean, new_clean)?;
+        Ok(())
+    }
+
     pub async fn about_remote(&self, name: &str) -> Result<(Option<u64>, Option<u64>), String> {
         self.ensure_running().await?;
         let res = self
@@ -323,6 +352,135 @@ impl RcloneDaemon {
         let used = res.get("used").and_then(|v| v.as_u64());
         let total = res.get("total").and_then(|v| v.as_u64());
         Ok((used, total))
+    }
+
+    /// Returns available free bytes on a destination (cloud remote or local path) if supported.
+    pub async fn about_dest_free(&self, dest_remote: &str, dest_path: &str) -> Option<u64> {
+        self.ensure_running().await.ok()?;
+        let is_local = dest_remote.trim().is_empty() || dest_remote.eq_ignore_ascii_case("local");
+        let fs = if is_local {
+            let norm = normalize_local_path(dest_path);
+            let mut p = PathBuf::from(&norm);
+            while !p.exists() {
+                if !p.pop() {
+                    break;
+                }
+            }
+            if !p.exists() {
+                return None;
+            }
+            p.to_string_lossy().to_string()
+        } else {
+            format!("{}:", dest_remote.trim().trim_end_matches(':'))
+        };
+
+        let res = self.rpc("operations/about", json!({ "fs": fs })).await.ok()?;
+        if let Some(free) = res.get("free").and_then(|v| v.as_u64()) {
+            return Some(free);
+        }
+        let total = res.get("total").and_then(|v| v.as_u64())?;
+        let used = res.get("used").and_then(|v| v.as_u64())?;
+        Some(total.saturating_sub(used))
+    }
+
+    /// Fast pre-flight dry-run that returns exact planned files, bytes, and deletes.
+    pub async fn estimate_transfer(
+        &self,
+        job: &TransferJob,
+        use_smart_filters: bool,
+    ) -> Result<TransferEstimate, String> {
+        let is_local_src =
+            job.source_remote.trim().is_empty() || job.source_remote.eq_ignore_ascii_case("local");
+        let src_fs = if is_local_src {
+            normalize_local_path(&job.source_path)
+        } else {
+            job.source_fs()
+        };
+
+        let subcmd = if is_local_src && Path::new(&src_fs).is_file() {
+            match job.mode {
+                crate::models::TransferMode::Move => "move",
+                _ => "copy",
+            }
+        } else {
+            job.mode.as_str()
+        };
+
+        let mut cmd = Command::new(&self.binary_path);
+        apply_rclone_env(&mut cmd, &self.config_path);
+        cmd.arg(subcmd)
+            .arg(&src_fs)
+            .arg(job.dest_fs())
+            .arg("--config")
+            .arg(&self.config_path)
+            .arg("--dry-run")
+            .arg("--fast-list")
+            .arg("--use-mmap")
+            .arg("--use-json-log")
+            .arg("--stats=999h")
+            .arg("--stats-log-level=NOTICE");
+
+        if use_smart_filters {
+            for pat in [
+                "node_modules/**",
+                ".DS_Store",
+                "Thumbs.db",
+                "desktop.ini",
+                "*.tmp",
+                "~$*",
+            ] {
+                cmd.arg("--exclude").arg(pat);
+            }
+        }
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("Pre-flight estimate failed: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Pre-flight check failed: {}",
+                stderr.lines().last().unwrap_or("unknown error")
+            ));
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut estimate = TransferEstimate::default();
+        for line in stderr.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(stats) = v.get("stats") {
+                    estimate.bytes_to_transfer = stats
+                        .get("totalBytes")
+                        .or_else(|| stats.get("bytes"))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(estimate.bytes_to_transfer);
+                    estimate.files_to_transfer = stats
+                        .get("totalTransfers")
+                        .or_else(|| stats.get("transfers"))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(estimate.files_to_transfer);
+                    estimate.deletes = stats
+                        .get("deletes")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(estimate.deletes);
+                }
+            }
+        }
+
+        Ok(estimate)
     }
 
     /// Lightweight probe used when a provider does not support `operations/about`
@@ -967,6 +1125,50 @@ fn delete_remote_from_ini(path: &Path, name: &str) -> Result<(), String> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let updated = remove_ini_section(&existing, name);
     std::fs::write(path, updated).map_err(|e| format!("Failed to update rclone.conf: {e}"))
+}
+
+pub fn rename_remote_in_ini(path: &Path, old_name: &str, new_name: &str) -> Result<(), String> {
+    let existing = std::fs::read_to_string(path)
+        .map_err(|e| format!("Could not read rclone.conf: {e}"))?;
+    let sections = extract_section_names(&existing);
+    if !sections.iter().any(|s| s == old_name) {
+        return Err(format!("Service '{old_name}' not found"));
+    }
+    if sections.iter().any(|s| s == new_name) {
+        return Err(format!("A service named '{new_name}' already exists"));
+    }
+
+    backup_conf_file(path);
+    let old_prefix = format!("{old_name}:");
+    let new_prefix = format!("{new_name}:");
+    let mut out = String::with_capacity(existing.len());
+
+    for line in existing.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            let sec = t[1..t.len() - 1].trim();
+            if sec == old_name {
+                out.push_str(&format!("[{new_name}]\n"));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else if let Some((k, v)) = t.split_once('=') {
+            // Update crypt remote references pointing to the renamed service
+            if k.trim().eq_ignore_ascii_case("remote") && v.trim().starts_with(&old_prefix) {
+                let updated_val = v.trim().replacen(&old_prefix, &new_prefix, 1);
+                out.push_str(&format!("{} = {updated_val}\n", k.trim()));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    std::fs::write(path, out).map_err(|e| format!("Failed to update rclone.conf: {e}"))
 }
 
 fn remove_ini_section(ini: &str, target: &str) -> String {

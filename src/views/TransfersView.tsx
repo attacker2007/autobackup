@@ -33,7 +33,13 @@ import type {
   TransferJob,
   TransferMode,
 } from "../types";
-import { formatBytes, formatRelativeTime, formatSpeed, formatTimestamp } from "../utils/format";
+import {
+  formatBytes,
+  formatCountdown,
+  formatRelativeTime,
+  formatSpeed,
+  formatTimestamp,
+} from "../utils/format";
 
 interface TransfersViewProps {
   jobs: TransferJob[];
@@ -311,8 +317,8 @@ export function TransfersView({
   const statusBadgeClass = (status: string) => {
     if (status === "running") return "badge badge-accent";
     if (status === "retrying") return "badge badge-warning";
-    if (status === "success") return "badge badge-success";
-    if (status === "failed") return "badge badge-danger";
+    if (status === "success" || status === "up_to_date") return "badge badge-success";
+    if (status === "failed" || status === "insufficient_space") return "badge badge-danger";
     if (status === "cancelled") return "badge badge-warning";
     return "badge";
   };
@@ -527,8 +533,8 @@ export function TransfersView({
                           : !job.enabled
                             ? t.transfers.schedulePaused
                             : `${t.transfers.nextRun}: ${formatTimestamp(job.nextRunAt, locale)}${
-                                formatRelativeTime(job.nextRunAt, locale)
-                                  ? ` (${formatRelativeTime(job.nextRunAt, locale)})`
+                                formatCountdown(job.nextRunAt)
+                                  ? ` (${formatCountdown(job.nextRunAt)} ${t.transfers.fromNow})`
                                   : ""
                               }`}
                       </span>
@@ -538,7 +544,10 @@ export function TransfersView({
                       {job.bwLimit && <span>{job.bwLimit}</span>}
                     </div>
 
-                    {job.lastError && (job.lastStatus === "failed" || job.lastStatus === "retrying") && (
+                    {job.lastError &&
+                      (job.lastStatus === "failed" ||
+                        job.lastStatus === "retrying" ||
+                        job.lastStatus === "insufficient_space") && (
                       <div
                         style={{
                           display: "flex",

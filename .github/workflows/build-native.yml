@@ -97,20 +97,42 @@ jobs:
         run: node scripts/download-rclone.mjs android-arm64
 
       - name: Initialize, Build & Sign Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1)}"
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           npm run tauri:android:init -- --ci
 
+          # Determine release version string (e.g. 3.0.4.5 from tag v3.0.4.5, or package.json)
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            RELEASE_VERSION="$(node -p "require('./package.json').version")"
+          fi
+          echo "Building Android APK for version: $RELEASE_VERSION"
+
           # Bundle rclone as an executable native library in jniLibs (required by Android 10+ SELinux W^X)
           mkdir -p src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
           cp src-tauri/binaries/rclone-aarch64-linux-android src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/librclone.so
           chmod 755 src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/librclone.so
 
+          # Compute monotonically increasing Android versionCode (e.g. 3.0.4.5 -> 3000405)
+          VERSION_CODE=$(node -e '
+            const parts = process.argv[1].split(/[.-]/).map(n => parseInt(n, 10) || 0);
+            const [maj=3, min=0, pat=0, rev=0] = parts;
+            console.log(maj * 1000000 + min * 10000 + pat * 100 + rev);
+          ' "$RELEASE_VERSION")
+
           # Use AGP's official useLegacyPackaging=true so librclone.so is extracted to nativeLibraryDir
           GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
           printf '\nandroid.packaging.jniLibs.useLegacyPackaging = true\n' >> "$GRADLE_FILE"
+          printf 'android.defaultConfig.versionCode = %s\n' "$VERSION_CODE" >> "$GRADLE_FILE"
+          printf 'android.defaultConfig.versionName = "%s"\n' "$RELEASE_VERSION" >> "$GRADLE_FILE"
 
           # Ensure AndroidManifest.xml grants network state and external storage permissions for file & folder syncs
           MANIFEST_FILE="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
@@ -149,29 +171,34 @@ jobs:
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           mkdir -p android-dist
 
-          # Generate signing key (or use secrets if configured in repo settings)
-          keytool -genkeypair -v \
-            -keystore android-dist/release.jks \
-            -alias autobackup \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass autobackup3000 -keypass autobackup3000 \
-            -dname "CN=AutoBackup, OU=Release, O=AutoBackup, L=Earth, S=Global, C=US"
+          # Use persistent signing keystore so Android upgrades never fail with conflicting packages
+          KS_PATH="android-dist/release.p12"
+          KS_PASS="${ANDROID_KEYSTORE_PASS:-autobackup3000}"
+          KEY_ALIAS="${ANDROID_KEY_ALIAS:-autobackup}"
+          KEY_PASS="${ANDROID_KEY_PASS:-autobackup3000}"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+          else
+            cp src-tauri/android-release.p12 "$KS_PATH"
+          fi
 
+          OUT_APK="android-dist/AutoBackup_${RELEASE_VERSION}_android-arm64.apk"
           "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" android-dist/aligned.apk
           "$BUILD_TOOLS/apksigner" sign \
-            --ks android-dist/release.jks \
-            --ks-key-alias autobackup \
-            --ks-pass pass:autobackup3000 \
-            --key-pass pass:autobackup3000 \
-            --out android-dist/AutoBackup_android-arm64.apk \
+            --ks "$KS_PATH" \
+            --ks-type PKCS12 \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$OUT_APK" \
             android-dist/aligned.apk
-          "$BUILD_TOOLS/apksigner" verify android-dist/AutoBackup_android-arm64.apk
+          "$BUILD_TOOLS/apksigner" verify "$OUT_APK"
 
       - name: Upload signed Android APK
         uses: actions/upload-artifact@v4
         with:
           name: autobackup-android-arm64
-          path: android-dist/AutoBackup_android-arm64.apk
+          path: android-dist/AutoBackup_*_android-arm64.apk
           if-no-files-found: error
 
   release:
@@ -185,10 +212,22 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Flatten release assets
+      - name: Flatten and version-tag release assets
         run: |
+          RELEASE_VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p flat-assets
-          find release-assets -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.apk" \) -exec cp -v {} flat-assets/ \;
+          find release-assets -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.apk" \) | while read -r f; do
+            base="$(basename "$f")"
+            # Replace semver prerelease hyphen (e.g. 3.0.4-5) with exact tag version (3.0.4.5)
+            newbase="$(echo "$base" | sed -E "s/[0-9]+\.[0-9]+\.[0-9]+([-][0-9]+)?/${RELEASE_VERSION}/g")"
+            # Ensure filename always includes the release version number
+            if [[ "$newbase" != *"$RELEASE_VERSION"* ]]; then
+              ext="${newbase##*.}"
+              stem="${newbase%.*}"
+              newbase="${stem}_${RELEASE_VERSION}.${ext}"
+            fi
+            cp -v "$f" "flat-assets/$newbase"
+          done
           ls -lh flat-assets
 
       - name: Publish GitHub Release

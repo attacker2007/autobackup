@@ -358,6 +358,22 @@ pub async fn delete_service(state: State<'_, AppState>, name: String) -> Result<
 }
 
 #[tauri::command]
+pub async fn rename_service(
+    state: State<'_, AppState>,
+    old_name: String,
+    new_name: String,
+) -> Result<(), String> {
+    let old_clean = old_name.trim().to_string();
+    let new_clean = new_name.trim().to_string();
+    state.daemon.rename_remote(&old_clean, &new_clean).await?;
+    let _ = state.db.rename_remote_in_jobs(&old_clean, &new_clean);
+    state.sessions.rename_health(&old_clean, &new_clean).await;
+    // Re-check renamed service so daemon & session status stay in sync
+    let _ = state.sessions.check_remote(&new_clean).await;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn check_service_session(
     state: State<'_, AppState>,
     name: String,

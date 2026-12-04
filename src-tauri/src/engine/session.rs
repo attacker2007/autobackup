@@ -80,6 +80,14 @@ impl SessionManager {
         health
     }
 
+    /// Transfers cached health metadata when a service is renamed.
+    pub async fn rename_health(&self, old_name: &str, new_name: &str) {
+        let mut map = self.health_map.write().await;
+        if let Some(health) = map.remove(old_name) {
+            map.insert(new_name.to_string(), health);
+        }
+    }
+
     /// Proactive keep-alive pass across all configured remotes.
     pub async fn refresh_all_sessions(&self) {
         if let Ok(remotes) = self.daemon.list_remotes().await {

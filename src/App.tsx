@@ -17,7 +17,7 @@ import type {
   UpdateInfo,
   UpdateProgress,
 } from "./types";
-import { formatSpeed } from "./utils/format";
+import { formatBytes, formatSpeed } from "./utils/format";
 import { TransfersView } from "./views/TransfersView";
 import { ServicesView } from "./views/ServicesView";
 import { AnalyticsView } from "./views/AnalyticsView";
@@ -180,6 +180,8 @@ function AppShell({
 
     let unlistenStats: (() => void) | undefined;
     let unlistenJobs: (() => void) | undefined;
+    let unlistenServices: (() => void) | undefined;
+    let unlistenPreflight: (() => void) | undefined;
     let unlistenUpdate: (() => void) | undefined;
 
     api
@@ -198,6 +200,36 @@ function AppShell({
       })
       .then((fn) => {
         unlistenJobs = fn;
+      })
+      .catch(() => {});
+
+    api
+      .onServicesUpdated(() => {
+        refreshCore();
+      })
+      .then((fn) => {
+        unlistenServices = fn;
+      })
+      .catch(() => {});
+
+    api
+      .onJobPreflight((info) => {
+        if (info.status === "up_to_date") {
+          notify(`${info.jobName}: ${t.transfers.preflightUpToDate}`);
+        } else if (info.status === "insufficient_space") {
+          notify(
+            `${info.jobName}: ${t.transfers.preflightLowSpace} (${formatBytes(info.bytesToTransfer)}${
+              info.freeBytes != null ? ` / ${formatBytes(info.freeBytes)}` : ""
+            })`
+          );
+        } else if (info.status === "starting") {
+          notify(
+            `${t.transfers.preflightStarting} "${info.jobName}": ${info.filesToTransfer} file(s) (${formatBytes(info.bytesToTransfer)})`
+          );
+        }
+      })
+      .then((fn) => {
+        unlistenPreflight = fn;
       })
       .catch(() => {});
 
@@ -221,9 +253,20 @@ function AppShell({
     return () => {
       unlistenStats?.();
       unlistenJobs?.();
+      unlistenServices?.();
+      unlistenPreflight?.();
       unlistenUpdate?.();
     };
-  }, [refreshCore, refreshAnalytics, refreshPlugins, checkUpdates]);
+  }, [
+    refreshCore,
+    refreshAnalytics,
+    refreshPlugins,
+    checkUpdates,
+    notify,
+    t.transfers.preflightLowSpace,
+    t.transfers.preflightStarting,
+    t.transfers.preflightUpToDate,
+  ]);
 
   useEffect(() => {
     if (tab === "analytics") {

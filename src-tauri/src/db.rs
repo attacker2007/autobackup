@@ -412,6 +412,24 @@ impl Database {
         Ok(())
     }
 
+    /// Updates all jobs referencing `old_name` as source_remote or dest_remote to `new_name`.
+    pub fn rename_remote_in_jobs(&self, old_name: &str, new_name: &str) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let c1 = conn
+            .execute(
+                "UPDATE jobs SET source_remote = ?2 WHERE source_remote = ?1",
+                params![old_name, new_name],
+            )
+            .map_err(|e| e.to_string())?;
+        let c2 = conn
+            .execute(
+                "UPDATE jobs SET dest_remote = ?2 WHERE dest_remote = ?1",
+                params![old_name, new_name],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(c1 + c2)
+    }
+
     // ── Runs & Analytics ──────────────────────────────────────────────────────
 
     pub fn insert_run(&self, run: &TransferRun) -> Result<(), String> {
@@ -535,7 +553,7 @@ impl Database {
                     COALESCE(SUM(bytes_transferred), 0),
                     COALESCE(SUM(files_transferred), 0),
                     COUNT(*),
-                    COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status IN ('success', 'up_to_date') THEN 1 ELSE 0 END), 0),
                     COALESCE(AVG(CASE WHEN avg_speed_bps > 0 THEN avg_speed_bps END), 0),
                     COALESCE(MAX(peak_speed_bps), 0)
                  FROM runs",
@@ -571,7 +589,7 @@ impl Database {
                         COALESCE(SUM(bytes_transferred), 0),
                         COALESCE(SUM(files_transferred), 0),
                         COUNT(*),
-                        COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0)
+                        COALESCE(SUM(CASE WHEN status IN ('success', 'up_to_date') THEN 1 ELSE 0 END), 0)
                  FROM runs
                  WHERE started_at >= datetime('now', ?1)
                  GROUP BY day

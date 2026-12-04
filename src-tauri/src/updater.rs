@@ -468,14 +468,17 @@ fn launch_installer_and_relaunch(installer_path: &Path) -> Result<(), String> {
 }
 
 pub fn is_newer_semver(latest: &str, current: &str) -> bool {
-    let parse = |s: &str| -> (u32, u32, u32) {
-        let core = s.split('-').next().unwrap_or(s);
-        let mut parts = core.split('.').filter_map(|p| p.parse::<u32>().ok());
-        (
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-        )
+    let parse = |s: &str| -> [u32; 4] {
+        let mut nums = s
+            .trim_start_matches('v')
+            .split(|c| c == '.' || c == '-')
+            .filter_map(|p| p.parse::<u32>().ok());
+        [
+            nums.next().unwrap_or(0),
+            nums.next().unwrap_or(0),
+            nums.next().unwrap_or(0),
+            nums.next().unwrap_or(0),
+        ]
     };
     parse(latest) > parse(current)
 }

@@ -133,13 +133,14 @@ pub fn run() {
                     }
                 });
 
-                // 2. Long-Lasting Session Keep-Alive Loop
+                // 2. Auto-verify all connected services immediately on open, then periodic keep-alive
                 let sess_loop = Arc::clone(&sessions_bg);
                 let db_sess = Arc::clone(&db_bg);
+                let sess_handle = app_handle.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(4)).await;
                     loop {
                         sess_loop.refresh_all_sessions().await;
+                        let _ = sess_handle.emit("services:updated", serde_json::json!({}));
                         let mins = db_sess
                             .get_settings()
                             .map(|s| s.session_keepalive_mins.max(5))
@@ -291,6 +292,7 @@ pub fn run() {
             commands::list_services,
             commands::create_service,
             commands::delete_service,
+            commands::rename_service,
             commands::check_service_session,
             commands::refresh_all_sessions,
             commands::authorize_service_oauth,

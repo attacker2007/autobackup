@@ -51,3 +51,17 @@ export function formatRelativeTime(iso: string | null | undefined, locale: strin
     return "";
   }
 }
+
+/** Formats the remaining time until a future ISO timestamp as DD:hh:mm. */
+export function formatCountdown(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const diffMs = Math.max(0, d.getTime() - Date.now());
+  const totalMins = Math.ceil(diffMs / 60000);
+  const days = Math.floor(totalMins / (24 * 60));
+  const hours = Math.floor((totalMins % (24 * 60)) / 60);
+  const mins = totalMins % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(days)}:${pad(hours)}:${pad(mins)}`;
+}

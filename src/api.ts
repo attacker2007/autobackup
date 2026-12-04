@@ -11,6 +11,7 @@ import type {
   DaemonStatus,
   DryRunResult,
   IntegrityResult,
+  JobPreflightEvent,
   LiveStats,
   LocalDirListing,
   PairingExport,
@@ -33,6 +34,10 @@ export const api = {
     listen<LiveStats>("stats:live", (event) => cb(event.payload)),
   onJobsUpdated: (cb: () => void): Promise<UnlistenFn> =>
     listen("jobs:updated", () => cb()),
+  onServicesUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen("services:updated", () => cb()),
+  onJobPreflight: (cb: (info: JobPreflightEvent) => void): Promise<UnlistenFn> =>
+    listen<JobPreflightEvent>("job:preflight", (event) => cb(event.payload)),
   onUpdateStatus: (cb: (status: UpdateProgress) => void): Promise<UnlistenFn> =>
     listen<UpdateProgress>("update:status", (event) => cb(event.payload)),
 
@@ -52,6 +57,8 @@ export const api = {
   listServices: () => invoke<ServiceRemote[]>("list_services"),
   createService: (input: CreateRemoteInput) => invoke<void>("create_service", { input }),
   deleteService: (name: string) => invoke<void>("delete_service", { name }),
+  renameService: (oldName: string, newName: string) =>
+    invoke<void>("rename_service", { oldName, newName }),
   checkServiceSession: (name: string) =>
     invoke<SessionHealth>("check_service_session", { name }),
   refreshAllSessions: () => invoke<ServiceRemote[]>("refresh_all_sessions"),

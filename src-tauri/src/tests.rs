@@ -2,7 +2,7 @@
 mod tests {
     use crate::db::Database;
     use crate::engine::pairing::{export_pairing_bundle, import_pairing_bundle};
-    use crate::engine::rcd::normalize_local_path;
+    use crate::engine::rcd::{normalize_local_path, rename_remote_in_ini};
     use crate::models::{CreateJobInput, TransferMode, TransferRun};
     use crate::plugins::PluginHost;
     use crate::scheduler::{compute_next_run, validate_cron};
@@ -171,10 +171,55 @@ mod tests {
     #[test]
     fn semver_update_comparison() {
         assert!(is_newer_semver("3.0.4", "3.0.3"));
+        assert!(is_newer_semver("3.0.4.5", "3.0.4"));
+        assert!(!is_newer_semver("3.0.4.5", "3.0.4-5"));
         assert!(is_newer_semver("3.1.0", "3.0.9"));
         assert!(is_newer_semver("4.0.0", "3.9.9"));
         assert!(!is_newer_semver("3.0.3", "3.0.3"));
         assert!(!is_newer_semver("3.0.2", "3.0.3"));
+    }
+
+    #[test]
+    fn rename_service_updates_conf_crypt_and_jobs() {
+        let dir = temp_dir("rename");
+        let conf = dir.join("rclone.conf");
+        std::fs::write(
+            &conf,
+            "[gdrive]\ntype = drive\ntoken = {}\n\n[vault]\ntype = crypt\nremote = gdrive:Vault\n",
+        )
+        .unwrap();
+
+        rename_remote_in_ini(&conf, "gdrive", "gdrive-personal").unwrap();
+        let updated = std::fs::read_to_string(&conf).unwrap();
+        assert!(updated.contains("[gdrive-personal]"));
+        assert!(!updated.contains("[gdrive]"));
+        assert!(updated.contains("remote = gdrive-personal:Vault"));
+
+        let db = Database::open(&dir.join("autobackup_v3.db")).unwrap();
+        let job = db
+            .create_job(
+                CreateJobInput {
+                    name: "Docs".into(),
+                    source_remote: "local".into(),
+                    source_path: "/tmp".into(),
+                    dest_remote: "gdrive".into(),
+                    dest_path: "Docs".into(),
+                    mode: TransferMode::Copy,
+                    schedule_cron: "".into(),
+                    enabled: true,
+                    transfers: None,
+                    checkers: None,
+                    bw_limit: None,
+                    backup_dir: None,
+                },
+                None,
+            )
+            .unwrap();
+        let touched = db.rename_remote_in_jobs("gdrive", "gdrive-personal").unwrap();
+        assert_eq!(touched, 1);
+        assert_eq!(db.get_job(&job.id).unwrap().unwrap().dest_remote, "gdrive-personal");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -59,6 +59,12 @@ impl JobScheduler {
         }
     }
 
+    async fn emit_preflight(&self, payload: serde_json::Value) {
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("job:preflight", payload);
+        }
+    }
+
     async fn send_os_notification(&self, title: &str, body: &str) {
         let enabled = self
             .db
@@ -143,10 +149,10 @@ impl JobScheduler {
 
         // Pre-flight redundancy check: verify local source exists before spawning rclone
         if (job.source_remote.trim().is_empty() || job.source_remote.eq_ignore_ascii_case("local"))
-            && !Path::new(&job.source_path).exists()
+            && !Path::new(&crate::engine::rcd::normalize_local_path(&job.source_path)).exists()
         {
             let err = format!("Source path does not exist: {}", job.source_path);
-            self.record_preflight_failure(&job, &now_str, next_run.as_deref(), &err)
+            self.record_preflight_failure(&job, &now_str, next_run.as_deref(), "failed", &err)
                 .await;
             return Err(err);
         }
@@ -178,6 +184,104 @@ impl JobScheduler {
             None
         };
 
+        // Pre-flight dry-run: estimate transfer volume, verify destination storage,
+        // and skip cleanly as "up_to_date" if nothing needs to be transferred.
+        if let Ok(est) = self.daemon.estimate_transfer(&job, use_smart_filters).await {
+            if est.files_to_transfer == 0 && est.bytes_to_transfer == 0 && est.deletes == 0 {
+                let run_id = Uuid::new_v4().to_string();
+                let run = TransferRun {
+                    id: run_id.clone(),
+                    job_id: job.id.clone(),
+                    job_name: job.name.clone(),
+                    mode: job.mode.as_str().to_string(),
+                    source_label: job.source_fs(),
+                    dest_label: job.dest_fs(),
+                    status: "up_to_date".into(),
+                    bytes_transferred: 0,
+                    files_transferred: 0,
+                    avg_speed_bps: 0.0,
+                    peak_speed_bps: 0.0,
+                    duration_ms: 0,
+                    error_message: None,
+                    started_at: now_str.clone(),
+                    finished_at: Some(now_str.clone()),
+                };
+                let _ = self.db.insert_run(&run);
+                let _ = self.db.record_job_outcome(
+                    &job.id,
+                    "up_to_date",
+                    Some(&now_str),
+                    next_run.as_deref(),
+                    None,
+                    true,
+                    false,
+                );
+                self.emit_jobs_updated().await;
+                self.emit_preflight(serde_json::json!({
+                    "jobId": job.id,
+                    "jobName": job.name,
+                    "status": "up_to_date",
+                    "filesToTransfer": 0,
+                    "bytesToTransfer": 0,
+                    "deletes": 0,
+                    "freeBytes": serde_json::Value::Null
+                }))
+                .await;
+                self.send_os_notification(
+                    &format!("Already synced: {}", job.name),
+                    "Everything is already up to date — nothing to transfer.",
+                )
+                .await;
+                return Ok(run_id);
+            }
+
+            let free_bytes = self
+                .daemon
+                .about_dest_free(&job.dest_remote, &job.dest_path)
+                .await;
+            if let Some(free) = free_bytes {
+                if est.bytes_to_transfer > free {
+                    let err = format!(
+                        "Not enough storage on {}: need {}, only {} available",
+                        job.dest_fs(),
+                        format_human_bytes(est.bytes_to_transfer),
+                        format_human_bytes(free)
+                    );
+                    self.record_preflight_failure(
+                        &job,
+                        &now_str,
+                        next_run.as_deref(),
+                        "insufficient_space",
+                        &err,
+                    )
+                    .await;
+                    self.emit_preflight(serde_json::json!({
+                        "jobId": job.id,
+                        "jobName": job.name,
+                        "status": "insufficient_space",
+                        "filesToTransfer": est.files_to_transfer,
+                        "bytesToTransfer": est.bytes_to_transfer,
+                        "deletes": est.deletes,
+                        "freeBytes": free
+                    }))
+                    .await;
+                    return Err(err);
+                }
+            }
+
+            // Inform the user how much is about to be transferred (no action needed)
+            self.emit_preflight(serde_json::json!({
+                "jobId": job.id,
+                "jobName": job.name,
+                "status": "starting",
+                "filesToTransfer": est.files_to_transfer,
+                "bytesToTransfer": est.bytes_to_transfer,
+                "deletes": est.deletes,
+                "freeBytes": free_bytes
+            }))
+            .await;
+        }
+
         let rcd_job_id = match self
             .daemon
             .start_job(&job, use_smart_filters, override_bw)
@@ -185,7 +289,7 @@ impl JobScheduler {
         {
             Ok(id) => id,
             Err(err) => {
-                self.record_preflight_failure(&job, &now_str, next_run.as_deref(), &err)
+                self.record_preflight_failure(&job, &now_str, next_run.as_deref(), "failed", &err)
                     .await;
                 return Err(err);
             }
@@ -267,6 +371,7 @@ impl JobScheduler {
         job: &TransferJob,
         now_str: &str,
         next_run: Option<&str>,
+        status: &str,
         err: &str,
     ) {
         let run = TransferRun {
@@ -276,7 +381,7 @@ impl JobScheduler {
             mode: job.mode.as_str().to_string(),
             source_label: job.source_fs(),
             dest_label: job.dest_fs(),
-            status: "failed".into(),
+            status: status.into(),
             bytes_transferred: 0,
             files_transferred: 0,
             avg_speed_bps: 0.0,
@@ -289,7 +394,7 @@ impl JobScheduler {
         let _ = self.db.insert_run(&run);
         let _ = self.db.record_job_outcome(
             &job.id,
-            "failed",
+            status,
             Some(now_str),
             next_run,
             Some(err),
@@ -456,7 +561,13 @@ impl JobScheduler {
                             0.0
                         };
 
-                        let final_status = if success { "success" } else { "failed" };
+                        let final_status = if !success {
+                            "failed"
+                        } else if last_files == 0 && last_bytes == 0 {
+                            "up_to_date"
+                        } else {
+                            "success"
+                        };
                         let _ = self.db.finish_run(
                             &run_id,
                             final_status,
@@ -518,11 +629,22 @@ impl JobScheduler {
                             .await;
 
                         if success {
-                            self.send_os_notification(
-                                &format!("Backup passed: {job_name}"),
-                                &format!("Transferred {last_files} file(s) cleanly."),
-                            )
-                            .await;
+                            if final_status == "up_to_date" {
+                                self.send_os_notification(
+                                    &format!("Already synced: {job_name}"),
+                                    "Everything is already up to date — nothing to transfer.",
+                                )
+                                .await;
+                            } else {
+                                self.send_os_notification(
+                                    &format!("Backup passed: {job_name}"),
+                                    &format!(
+                                        "Transferred {last_files} file(s) ({}).",
+                                        format_human_bytes(last_bytes)
+                                    ),
+                                )
+                                .await;
+                            }
 
                             // Optional Plugin: Auto Post-Sync Checksum Audit
                             if self.plugins.is_enabled("post-sync-verify").await {
@@ -821,5 +943,25 @@ fn map_dow_atom(atom: &str) -> String {
         "5" => "FRI".into(),
         "6" => "SAT".into(),
         other => other.to_string(),
+    }
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes == 0 {
+        return "0 B".into();
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else if val >= 10.0 {
+        format!("{val:.1} {}", UNITS[idx])
+    } else {
+        format!("{val:.2} {}", UNITS[idx])
     }
 }

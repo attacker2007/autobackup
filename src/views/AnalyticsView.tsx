@@ -21,8 +21,8 @@ export function AnalyticsView({
   const [statusFilter, setStatusFilter] = useState<"all" | "success" | "failed">("all");
 
   const filteredRuns = runs.filter((r) => {
-    if (statusFilter === "success") return r.status === "success";
-    if (statusFilter === "failed") return r.status === "failed";
+    if (statusFilter === "success") return r.status === "success" || r.status === "up_to_date";
+    if (statusFilter === "failed") return r.status === "failed" || r.status === "insufficient_space";
     return true;
   });
 
@@ -36,8 +36,8 @@ export function AnalyticsView({
   );
 
   const statusBadgeClass = (status: string) => {
-    if (status === "success") return "badge badge-success";
-    if (status === "failed") return "badge badge-danger";
+    if (status === "success" || status === "up_to_date") return "badge badge-success";
+    if (status === "failed" || status === "insufficient_space") return "badge badge-danger";
     if (status === "running") return "badge badge-accent";
     return "badge badge-warning";
   };
@@ -238,7 +238,8 @@ export function AnalyticsView({
                         </td>
                         <td>
                           <strong>{run.jobName}</strong>
-                          {run.errorMessage && run.status === "failed" && (
+                          {run.errorMessage &&
+                            (run.status === "failed" || run.status === "insufficient_space") && (
                             <div
                               style={{
                                 fontSize: 11.5,
