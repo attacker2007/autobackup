@@ -1,4 +1,5 @@
 use crate::db::Database;
+use crate::engine::nearby::NearbyManager;
 use crate::engine::oauth::run_pkce_oauth;
 use crate::engine::pairing::{export_pairing_bundle, import_pairing_bundle};
 use crate::engine::rcd::{normalize_local_path, RcloneDaemon};
@@ -6,8 +7,9 @@ use crate::engine::session::SessionManager;
 use crate::models::{
     AnalyticsSummary, AppSettings, CatalogPlugin, CreateCryptInput, CreateJobInput,
     CreateRemoteInput, DaemonStatus, DryRunResult, IntegrityResult, LiveStats, LocalDirListing,
-    LocalEntry, PairingExport, PkceOAuthInput, PluginManifest, RemoteEntry, ServiceRemote,
-    SessionHealth, TransferJob, TransferRun, UpdateInfo, UpdateProgress,
+    LocalEntry, NearbyDevice, NearbyShareInfo, PairingExport, PkceOAuthInput, PluginManifest,
+    RemoteEntry, ServiceRemote, SessionHealth, TransferJob, TransferRun, UpdateInfo,
+    UpdateProgress,
 };
 use crate::plugins::PluginHost;
 use crate::scheduler::{compute_next_run, validate_cron, JobScheduler};
@@ -23,6 +25,7 @@ pub struct AppState {
     pub scheduler: Arc<JobScheduler>,
     pub plugins: Arc<PluginHost>,
     pub updater: Arc<UpdateManager>,
+    pub nearby: Arc<NearbyManager>,
 }
 
 // ── Daemon & Live Stats ───────────────────────────────────────────────────────
@@ -477,6 +480,49 @@ pub async fn import_pairing(
     payload: String,
     pin: String,
 ) -> Result<usize, String> {
+    let count = import_pairing_bundle(state.daemon.config_path(), &payload, &pin)?;
+    state.sessions.refresh_all_sessions().await;
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn start_nearby_share(
+    state: State<'_, AppState>,
+    pin: String,
+    remotes: Option<Vec<String>>,
+) -> Result<NearbyShareInfo, String> {
+    let bundle = export_pairing_bundle(state.daemon.config_path(), &pin, remotes)?;
+    state
+        .nearby
+        .start_sharing(bundle.payload, bundle.remote_count)
+        .await
+}
+
+#[tauri::command]
+pub async fn stop_nearby_share(state: State<'_, AppState>) -> Result<(), String> {
+    state.nearby.stop_sharing().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn discover_nearby_devices(
+    state: State<'_, AppState>,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<NearbyDevice>, String> {
+    state
+        .nearby
+        .discover_devices(timeout_ms.unwrap_or(3000))
+        .await
+}
+
+#[tauri::command]
+pub async fn import_from_nearby_device(
+    state: State<'_, AppState>,
+    ip: String,
+    port: u16,
+    pin: String,
+) -> Result<usize, String> {
+    let payload = state.nearby.fetch_bundle(&ip, port).await?;
     let count = import_pairing_bundle(state.daemon.config_path(), &payload, &pin)?;
     state.sessions.refresh_all_sessions().await;
     Ok(count)

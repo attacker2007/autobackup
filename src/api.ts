@@ -14,6 +14,8 @@ import type {
   JobPreflightEvent,
   LiveStats,
   LocalDirListing,
+  NearbyDevice,
+  NearbyShareInfo,
   PairingExport,
   PkceOAuthInput,
   PluginManifest,
@@ -82,6 +84,13 @@ export const api = {
     invoke<PairingExport>("export_pairing", { pin, remotes }),
   importPairing: (payload: string, pin: string) =>
     invoke<number>("import_pairing", { payload, pin }),
+  startNearbyShare: (pin: string, remotes?: string[]) =>
+    invoke<NearbyShareInfo>("start_nearby_share", { pin, remotes }),
+  stopNearbyShare: () => invoke<void>("stop_nearby_share"),
+  discoverNearbyDevices: (timeoutMs = 3000) =>
+    invoke<NearbyDevice[]>("discover_nearby_devices", { timeoutMs }),
+  importFromNearbyDevice: (ip: string, port: number, pin: string) =>
+    invoke<number>("import_from_nearby_device", { ip, port, pin }),
   syncServicesPush: (hubRemote: string, passphrase: string) =>
     invoke<number>("sync_services_push", { hubRemote, passphrase }),
   syncServicesPull: (hubRemote: string, passphrase: string) =>

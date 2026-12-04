@@ -10,6 +10,7 @@ mod tests;
 
 use crate::commands::AppState;
 use crate::db::Database;
+use crate::engine::nearby::NearbyManager;
 use crate::engine::rcd::RcloneDaemon;
 use crate::engine::session::SessionManager;
 use crate::plugins::PluginHost;
@@ -91,6 +92,7 @@ pub fn run() {
             let sessions = SessionManager::new(Arc::clone(&daemon));
             let plugins = PluginHost::new(&config_dir);
             let updater = UpdateManager::new();
+            let nearby = NearbyManager::new();
             let scheduler = JobScheduler::new(
                 Arc::clone(&db),
                 Arc::clone(&daemon),
@@ -272,6 +274,7 @@ pub fn run() {
                 scheduler,
                 plugins,
                 updater,
+                nearby,
             });
 
             Ok(())
@@ -302,6 +305,10 @@ pub fn run() {
             commands::create_crypt_vault,
             commands::export_pairing,
             commands::import_pairing,
+            commands::start_nearby_share,
+            commands::stop_nearby_share,
+            commands::discover_nearby_devices,
+            commands::import_from_nearby_device,
             commands::sync_services_push,
             commands::sync_services_pull,
             commands::import_rclone_config,

@@ -62,109 +62,92 @@ impl PluginHost {
     }
 
     pub async fn is_enabled(&self, plugin_id: &str) -> bool {
-        self.manifests
-            .read()
-            .await
-            .iter()
-            .any(|p| p.id == plugin_id && p.enabled)
+        let manifests = self.manifests.read().await;
+        let has = |id: &str| manifests.iter().any(|p| p.id == id && p.enabled);
+        if has(plugin_id) {
+            return true;
+        }
+        // Backward-compatible mapping from legacy plugin IDs to consolidated v2 suites
+        match plugin_id {
+            "dry-run-preview" | "integrity-verifier" | "post-sync-verify" => {
+                has("transfer-safety-suite")
+            }
+            "qr-device-pairing" | "cloud-config-sync" => has("device-sync-hub"),
+            "webhook-alerts" | "stale-job-watchdog" => has("alerts-watchdog"),
+            "smart-filters" | "bandwidth-scheduler" => has("smart-optimizer"),
+            "retention-pruner" | "max-compression" => has("storage-saver"),
+            _ => false,
+        }
     }
 
     pub async fn catalog(&self) -> Vec<CatalogPlugin> {
         let installed = self.manifests.read().await;
-        let defs: &[(&str, &str, &str, &str, &[&str])] = &[
+        let defs: &[(&str, &str, &str, &str, &str, &[&str])] = &[
             (
-                "crypt-vault",
-                "Zero-Knowledge Encrypted Vaults",
-                "Encrypt files and filenames client-side using rclone crypt before uploading to any cloud.",
-                "Security",
-                &["on_remote_added"],
-            ),
-            (
-                "dry-run-preview",
-                "Dry-Run Change Preview",
-                "Simulate any copy, sync, or move job before running it so you can see planned changes safely.",
+                "transfer-safety-suite",
+                "Safety & Verification Suite",
+                "2.0.0",
+                "All-in-one protection: Dry-Run change preview, manual checksum verification, and automatic post-sync integrity audits.",
                 "Safety",
-                &["on_job_start"],
+                &["on_job_start", "on_job_complete", "on_job_error"],
             ),
             (
-                "integrity-verifier",
-                "Checksum Integrity Verifier",
-                "Verify remote files against source checksums (rclone check) to detect missing or corrupted files.",
-                "Safety",
-                &["on_job_complete"],
-            ),
-            (
-                "qr-device-pairing",
-                "Encrypted QR Device Pairing",
-                "Export connected services as a PIN-encrypted QR code to link Android & Desktop in seconds.",
-                "Connectivity",
-                &["on_remote_added"],
-            ),
-            (
-                "cloud-config-sync",
-                "Encrypted Multi-Device Config Sync",
-                "Push and pull your encrypted services list across Windows, macOS, and Android using any cloud you already connected.",
+                "device-sync-hub",
+                "Multi-Device Sync & Nearby Pairing",
+                "2.0.0",
+                "Pair Desktop & Android via camera QR scanning, LocalSend-style nearby LAN auto-discovery, or encrypted cloud config sync.",
                 "Connectivity",
                 &["on_remote_added"],
             ),
             (
                 "cloud-explorer",
                 "Cloud Explorer & Downloader",
+                "1.1.0",
                 "Browse folders and backed-up files on any connected cloud service and download them straight to your device.",
                 "Connectivity",
                 &["on_remote_added"],
             ),
             (
-                "webhook-alerts",
-                "Webhook Alerts (Discord / Slack / ntfy)",
-                "Send real-time HTTP notifications when background jobs complete or fail.",
-                "Automation",
-                &["on_job_complete", "on_job_error", "on_watchdog_alert"],
+                "storage-saver",
+                "Ultra-Compact Archiver & Retention",
+                "2.0.0",
+                "Compresses local folders to minimum size (maximum Deflate level-9 compression) to save cloud storage, plus versioned snapshot retention.",
+                "Storage",
+                &["on_job_start", "on_job_complete"],
             ),
             (
-                "post-sync-verify",
-                "Auto Post-Sync Checksum Audit",
-                "Automatically runs checksum verification after every completed sync or move job and alerts if files mismatch.",
-                "Safety",
-                &["on_job_complete", "on_job_error"],
-            ),
-            (
-                "stale-job-watchdog",
-                "Failure & Stale-Job Watchdog",
-                "Detects consecutive job failures (2+ in a row) and escalates urgent desktop and webhook alerts.",
-                "Reliability",
-                &["on_job_error", "on_watchdog_alert"],
-            ),
-            (
-                "smart-filters",
-                "Smart Exclusion Filters",
-                "Automatically skips OS junk, temp files, and build caches (node_modules, .DS_Store, Thumbs.db, *.tmp) to save bandwidth.",
-                "Productivity",
-                &["on_job_start"],
-            ),
-            (
-                "bandwidth-scheduler",
-                "Off-Peak Bandwidth Scheduler",
-                "Caps background transfer speed to 10 MB/s during daytime work hours (09:00–18:00) and unlocks full speed overnight.",
+                "smart-optimizer",
+                "Smart Filters & Off-Peak Optimizer",
+                "2.0.0",
+                "Skips OS junk and build caches (node_modules, .DS_Store, Thumbs.db, *.tmp) and caps daytime bandwidth (09:00–18:00) for zero lag.",
                 "Performance",
                 &["on_job_start"],
             ),
             (
-                "retention-pruner",
-                "Versioned Snapshot Retention",
-                "Automatically prunes old dated snapshot folders inside your versioned backup directory so cloud storage stays tidy.",
-                "Storage",
-                &["on_job_complete"],
+                "alerts-watchdog",
+                "Alerts & Failure Watchdog",
+                "2.0.0",
+                "Real-time Discord, Slack, ntfy, or custom HTTP webhooks plus automatic escalation when a job fails 2+ times in a row.",
+                "Automation",
+                &["on_job_complete", "on_job_error", "on_watchdog_alert"],
+            ),
+            (
+                "crypt-vault",
+                "Zero-Knowledge Encrypted Vaults",
+                "1.0.0",
+                "Encrypt files and filenames client-side using rclone crypt before uploading to any cloud.",
+                "Security",
+                &["on_remote_added"],
             ),
         ];
 
         defs.iter()
-            .map(|(id, name, desc, cat, hooks)| {
+            .map(|(id, name, version, desc, cat, hooks)| {
                 let existing = installed.iter().find(|p| p.id == *id);
                 CatalogPlugin {
                     id: (*id).into(),
                     name: (*name).into(),
-                    version: "1.0.0".into(),
+                    version: (*version).into(),
                     description: (*desc).into(),
                     category: (*cat).into(),
                     hooks: hooks.iter().map(|h| (*h).into()).collect(),

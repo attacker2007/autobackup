@@ -115,8 +115,12 @@ export function TransfersView({
 
   const isAndroid = platform === "android" || /android/i.test(navigator.userAgent);
 
-  const hasDryRun = enabledPlugins.has("dry-run-preview");
-  const hasIntegrity = enabledPlugins.has("integrity-verifier");
+  const hasDryRun =
+    enabledPlugins.has("transfer-safety-suite") || enabledPlugins.has("dry-run-preview");
+  const hasIntegrity =
+    enabledPlugins.has("transfer-safety-suite") || enabledPlugins.has("integrity-verifier");
+  const hasMaxCompression =
+    enabledPlugins.has("storage-saver") || enabledPlugins.has("max-compression");
 
   const openCreate = () => {
     const defaultDest = services[0]?.name ?? "local";
@@ -935,6 +939,11 @@ export function TransfersView({
                       />
                       <span className="label-with-hint">
                         <span>{t.transfers.zipBeforeUpload}</span>
+                        {hasMaxCompression && (
+                          <span className="badge badge-success">
+                            {t.transfers.maxCompressionActive}
+                          </span>
+                        )}
                         <Hint text={t.hints.zipBeforeUpload} />
                       </span>
                     </label>

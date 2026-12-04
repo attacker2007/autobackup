@@ -1475,11 +1475,15 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// Compresses a local directory into a standards-compliant Deflate `.zip` archive so folders
-/// with many small files upload as a single fast stream. Returns `(files_archived, zip_size_bytes)`.
+/// with many small files upload as a single fast stream.
+/// When `max_compression` is true (Ultra-Compact Archiver plugin), uses Deflate level 9 (best)
+/// to achieve the smallest possible archive size on cloud storage.
+/// Returns `(files_archived, zip_size_bytes)`.
 pub fn zip_directory(
     source_dir: &Path,
     dest_zip: &Path,
     skip_smart_filters: bool,
+    max_compression: bool,
 ) -> Result<(u64, u64), String> {
     use flate2::write::DeflateEncoder;
     use flate2::Compression;
@@ -1546,7 +1550,12 @@ pub fn zip_directory(
             let crc = crc32fast::hash(&raw);
             let uncomp_size = raw.len() as u32;
 
-            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+            let comp_level = if max_compression {
+                Compression::best()
+            } else {
+                Compression::fast()
+            };
+            let mut encoder = DeflateEncoder::new(Vec::new(), comp_level);
             encoder
                 .write_all(&raw)
                 .map_err(|e| format!("Failed compressing '{}': {e}", path.display()))?;

@@ -265,6 +265,21 @@ export interface RemoteEntry {
   modTime: string | null;
 }
 
+export interface NearbyDevice {
+  ip: string;
+  port: number;
+  deviceName: string;
+  platform: string;
+  remoteCount: number;
+}
+
+export interface NearbyShareInfo {
+  deviceName: string;
+  platform: string;
+  port: number;
+  remoteCount: number;
+}
+
 export interface JobPreflightEvent {
   jobId: string;
   jobName: string;

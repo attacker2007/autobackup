@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  Camera,
   Check,
   CheckCircle2,
   Cloud,
@@ -15,10 +16,12 @@ import {
   Pencil,
   Plus,
   QrCode,
+  Radio,
   RefreshCw,
   ShieldAlert,
   Trash2,
   Upload,
+  Wifi,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -29,6 +32,8 @@ import { useI18n } from "../i18n";
 import type {
   CreateCryptInput,
   LocalDirListing,
+  NearbyDevice,
+  NearbyShareInfo,
   PairingExport,
   RemoteEntry,
   ServiceRemote,
@@ -120,8 +125,10 @@ export function ServicesView({
 }: ServicesViewProps) {
   const { t, locale } = useI18n();
   const hasVaultPlugin = enabledPlugins.has("crypt-vault");
-  const hasPairingPlugin = enabledPlugins.has("qr-device-pairing");
-  const hasCloudSyncPlugin = enabledPlugins.has("cloud-config-sync");
+  const hasPairingPlugin =
+    enabledPlugins.has("device-sync-hub") || enabledPlugins.has("qr-device-pairing");
+  const hasCloudSyncPlugin =
+    enabledPlugins.has("device-sync-hub") || enabledPlugins.has("cloud-config-sync");
   const hasExplorerPlugin = enabledPlugins.has("cloud-explorer");
   const isAndroid = platform === "android" || /android/i.test(navigator.userAgent);
   const [modalOpen, setModalOpen] = useState(false);
@@ -166,11 +173,145 @@ export function ServicesView({
     filenameEncryption: "standard",
   });
 
-  // QR Pairing state
-  const [pairTab, setPairTab] = useState<"export" | "import">("export");
+  // QR Pairing, Camera Scanner & Nearby LAN Discovery state
+  const [pairTab, setPairTab] = useState<"export" | "import" | "nearby">("export");
   const [pairPin, setPairPin] = useState("");
   const [pairExport, setPairExport] = useState<PairingExport | null>(null);
   const [pairImportCode, setPairImportCode] = useState("");
+  const [cameraActive, setCameraActive] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const scanTimerRef = useRef<number | null>(null);
+  const [nearbyShare, setNearbyShare] = useState<NearbyShareInfo | null>(null);
+  const [nearbyDevices, setNearbyDevices] = useState<NearbyDevice[]>([]);
+  const [scanningNearby, setScanningNearby] = useState(false);
+  const [selectedNearby, setSelectedNearby] = useState<NearbyDevice | null>(null);
+
+  const stopCameraScanner = () => {
+    if (scanTimerRef.current !== null) {
+      window.clearInterval(scanTimerRef.current);
+      scanTimerRef.current = null;
+    }
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((t) => t.stop());
+      cameraStreamRef.current = null;
+    }
+    setCameraActive(false);
+  };
+
+  useEffect(() => {
+    if (!pairOpen) {
+      stopCameraScanner();
+    }
+    return () => {
+      stopCameraScanner();
+    };
+  }, [pairOpen]);
+
+  const startCameraScanner = async () => {
+    setError(null);
+    const BarcodeDetectorCtor = (
+      window as unknown as {
+        BarcodeDetector?: new (opts: { formats: string[] }) => {
+          detect: (src: HTMLVideoElement) => Promise<Array<{ rawValue: string }>>;
+        };
+      }
+    ).BarcodeDetector;
+
+    if (!navigator.mediaDevices?.getUserMedia || !BarcodeDetectorCtor) {
+      setError(t.services.pairCameraUnsupported);
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment" },
+      });
+      cameraStreamRef.current = stream;
+      setCameraActive(true);
+      const detector = new BarcodeDetectorCtor({ formats: ["qr_code"] });
+
+      window.setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(() => {});
+        }
+      }, 60);
+
+      scanTimerRef.current = window.setInterval(async () => {
+        if (!videoRef.current || videoRef.current.readyState < 2) return;
+        try {
+          const codes = await detector.detect(videoRef.current);
+          const match = codes.find((c) => c.rawValue?.trim().startsWith("AB3:"));
+          if (match) {
+            setPairImportCode(match.rawValue.trim());
+            stopCameraScanner();
+            onNotify(t.services.pairQrScanned);
+          }
+        } catch {
+          // Ignore single frame detection errors
+        }
+      }, 280);
+    } catch (err) {
+      stopCameraScanner();
+      setError(String(err));
+    }
+  };
+
+  const handleStartNearbyShare = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const info = await api.startNearbyShare(pairPin);
+      setNearbyShare(info);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleStopNearbyShare = async () => {
+    await api.stopNearbyShare().catch(() => {});
+    setNearbyShare(null);
+  };
+
+  const handleScanNearby = async () => {
+    setScanningNearby(true);
+    setError(null);
+    setSelectedNearby(null);
+    try {
+      const found = await api.discoverNearbyDevices(3000);
+      setNearbyDevices(found);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setScanningNearby(false);
+    }
+  };
+
+  const handleImportNearby = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedNearby) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const count = await api.importFromNearbyDevice(
+        selectedNearby.ip,
+        selectedNearby.port,
+        pairPin
+      );
+      onNotify(`${t.services.importedCount}: ${count}`);
+      setPairOpen(false);
+      setPairPin("");
+      setSelectedNearby(null);
+      await onRefresh();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const selectedProvider =
     PROVIDERS.find((p) => p.id === providerId) ?? PROVIDERS[0];
@@ -1402,11 +1543,12 @@ export function ServicesView({
                 <X size={16} />
               </button>
             </div>
-            <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+            <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
               <button
                 type="button"
                 className={`btn btn-sm ${pairTab === "export" ? "btn-primary" : ""}`}
                 onClick={() => {
+                  stopCameraScanner();
                   setPairTab("export");
                   setError(null);
                 }}
@@ -1422,6 +1564,19 @@ export function ServicesView({
                 }}
               >
                 {t.services.pairImportTab}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${pairTab === "nearby" ? "btn-primary" : ""}`}
+                onClick={() => {
+                  stopCameraScanner();
+                  setPairTab("nearby");
+                  setError(null);
+                  handleScanNearby();
+                }}
+              >
+                <Wifi size={13} />
+                {t.services.pairNearbyTab}
               </button>
             </div>
 
@@ -1440,10 +1595,52 @@ export function ServicesView({
                     onChange={(e) => setPairPin(e.target.value)}
                   />
                 </div>
-                <button type="submit" className="btn btn-primary" disabled={saving}>
-                  <QrCode size={15} />
-                  {t.services.pairGenerate}
-                </button>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button type="submit" className="btn btn-primary" disabled={saving}>
+                    <QrCode size={15} />
+                    {t.services.pairGenerate}
+                  </button>
+                  {nearbyShare ? (
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={handleStopNearbyShare}
+                    >
+                      <Radio size={15} />
+                      {t.services.pairStopNearby}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={saving || pairPin.trim().length < 4}
+                      onClick={handleStartNearbyShare}
+                    >
+                      <Wifi size={15} />
+                      {t.services.pairShareNearby}
+                    </button>
+                  )}
+                </div>
+                {nearbyShare && (
+                  <div
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--success-soft)",
+                      color: "var(--success)",
+                      fontSize: 12.5,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                    }}
+                  >
+                    <Radio size={14} />
+                    <span>
+                      {t.services.pairSharingActive}: <strong>{nearbyShare.deviceName}</strong> (
+                      {nearbyShare.remoteCount})
+                    </span>
+                  </div>
+                )}
                 {pairExport && (
                   <div className="stack" style={{ alignItems: "center", marginTop: 8 }}>
                     {pairExport.qrSvg && (
@@ -1473,8 +1670,43 @@ export function ServicesView({
                   </div>
                 )}
               </form>
-            ) : (
+            ) : pairTab === "import" ? (
               <form onSubmit={handleImportPairing} className="stack">
+                <div style={{ display: "flex", gap: 8 }}>
+                  {cameraActive ? (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={stopCameraScanner}
+                    >
+                      <Camera size={14} />
+                      {t.services.pairStopCamera}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={startCameraScanner}
+                    >
+                      <Camera size={14} />
+                      {t.services.pairScanCamera}
+                    </button>
+                  )}
+                </div>
+                {cameraActive && (
+                  <video
+                    ref={videoRef}
+                    playsInline
+                    muted
+                    style={{
+                      width: "100%",
+                      maxHeight: 240,
+                      borderRadius: "var(--radius-sm)",
+                      background: "#000",
+                      objectFit: "cover",
+                    }}
+                  />
+                )}
                 <div className="field">
                   <label>{t.services.pairCode}</label>
                   <textarea
@@ -1506,6 +1738,81 @@ export function ServicesView({
                   </button>
                 </div>
               </form>
+            ) : (
+              <div className="stack">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={scanningNearby}
+                    onClick={handleScanNearby}
+                  >
+                    <RefreshCw size={14} />
+                    {scanningNearby ? t.services.pairScanningNearby : t.services.pairScanNearby}
+                  </button>
+                </div>
+
+                {nearbyDevices.length === 0 && !scanningNearby ? (
+                  <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "8px 0" }}>
+                    {t.services.pairNoNearby}
+                  </div>
+                ) : (
+                  <div className="stack">
+                    {nearbyDevices.map((dev) => {
+                      const isSel =
+                        selectedNearby?.ip === dev.ip && selectedNearby?.port === dev.port;
+                      return (
+                        <button
+                          key={`${dev.ip}:${dev.port}`}
+                          type="button"
+                          className="menu-item"
+                          style={{
+                            justifyContent: "space-between",
+                            border: isSel
+                              ? "1px solid var(--accent)"
+                              : "1px solid var(--border-color)",
+                            background: isSel ? "var(--accent-soft)" : "var(--bg-subtle)",
+                          }}
+                          onClick={() => setSelectedNearby(dev)}
+                        >
+                          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <Wifi size={15} style={{ color: "var(--accent)" }} />
+                            <strong>{dev.deviceName}</strong>
+                            <span className="badge">{dev.platform}</span>
+                          </span>
+                          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                            {dev.ip} · {dev.remoteCount}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {selectedNearby && (
+                  <form onSubmit={handleImportNearby} className="stack">
+                    <div className="field">
+                      <label>{t.services.pairPin}</label>
+                      <input
+                        className="input"
+                        type="password"
+                        required
+                        minLength={4}
+                        value={pairPin}
+                        onChange={(e) => setPairPin(e.target.value)}
+                      />
+                    </div>
+                    <div className="modal-footer">
+                      <button type="button" className="btn" onClick={() => setPairOpen(false)}>
+                        {t.services.cancel}
+                      </button>
+                      <button type="submit" className="btn btn-primary" disabled={saving}>
+                        {saving ? t.common.loading : t.services.pairImportNearby}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
             )}
           </div>
         </div>

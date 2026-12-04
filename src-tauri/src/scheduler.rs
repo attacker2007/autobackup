@@ -174,6 +174,7 @@ impl JobScheduler {
         // Check active plugins that influence transfer behavior
         let use_smart_filters = self.plugins.is_enabled("smart-filters").await;
         let use_bw_scheduler = self.plugins.is_enabled("bandwidth-scheduler").await;
+        let use_max_compression = self.plugins.is_enabled("storage-saver").await;
         let override_bw = if use_bw_scheduler && job.bw_limit.trim().is_empty() {
             let hour = Local::now().hour();
             if (9..18).contains(&hour) {
@@ -226,7 +227,12 @@ impl JobScheduler {
             let src_dir = std::path::PathBuf::from(&norm_src);
             let zip_dest_clone = zip_dest.clone();
             let zip_res = tokio::task::spawn_blocking(move || {
-                crate::engine::rcd::zip_directory(&src_dir, &zip_dest_clone, use_smart_filters)
+                crate::engine::rcd::zip_directory(
+                    &src_dir,
+                    &zip_dest_clone,
+                    use_smart_filters,
+                    use_max_compression,
+                )
             })
             .await
             .map_err(|e| format!("Zip task failed: {e}"))

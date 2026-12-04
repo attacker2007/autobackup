@@ -57,7 +57,8 @@ export function SettingsView({
   const [whUrl, setWhUrl] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const hasWebhookPlugin = enabledPlugins.has("webhook-alerts");
+  const hasWebhookPlugin =
+    enabledPlugins.has("alerts-watchdog") || enabledPlugins.has("webhook-alerts");
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

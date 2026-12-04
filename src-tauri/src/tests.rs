@@ -283,23 +283,27 @@ mod tests {
         let host = PluginHost::new(&dir);
 
         let catalog = host.catalog().await;
-        assert!(catalog.iter().any(|p| p.id == "cloud-config-sync"));
-        assert!(catalog.iter().any(|p| p.id == "cloud-explorer"));
-        assert!(catalog.iter().any(|p| p.id == "post-sync-verify"));
-        assert!(catalog.iter().any(|p| p.id == "stale-job-watchdog"));
-        assert!(catalog.iter().any(|p| p.id == "smart-filters"));
-        assert!(catalog.iter().any(|p| p.id == "bandwidth-scheduler"));
-        assert!(catalog.iter().any(|p| p.id == "retention-pruner"));
+        assert_eq!(catalog.len(), 7);
+        assert!(catalog.iter().any(|p| p.id == "transfer-safety-suite" && p.version == "2.0.0"));
+        assert!(catalog.iter().any(|p| p.id == "device-sync-hub" && p.version == "2.0.0"));
+        assert!(catalog.iter().any(|p| p.id == "cloud-explorer" && p.version == "1.1.0"));
+        assert!(catalog.iter().any(|p| p.id == "storage-saver" && p.version == "2.0.0"));
+        assert!(catalog.iter().any(|p| p.id == "smart-optimizer" && p.version == "2.0.0"));
+        assert!(catalog.iter().any(|p| p.id == "alerts-watchdog" && p.version == "2.0.0"));
+        assert!(catalog.iter().any(|p| p.id == "crypt-vault" && p.version == "1.0.0"));
         assert!(catalog.iter().all(|p| !p.installed));
 
-        let installed = host.install_catalog_plugin("cloud-config-sync").await.unwrap();
+        let installed = host.install_catalog_plugin("device-sync-hub").await.unwrap();
         assert!(installed.enabled);
+        assert_eq!(installed.version, "2.0.0");
+        assert!(host.is_enabled("qr-device-pairing").await);
+        assert!(host.is_enabled("cloud-config-sync").await);
         assert_eq!(host.list().await.len(), 1);
 
-        let disabled = host.set_enabled("cloud-config-sync", false).await.unwrap();
+        let disabled = host.set_enabled("device-sync-hub", false).await.unwrap();
         assert!(!disabled.enabled);
 
-        host.delete_plugin("cloud-config-sync").await.unwrap();
+        host.delete_plugin("device-sync-hub").await.unwrap();
         assert_eq!(host.list().await.len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -316,11 +320,17 @@ mod tests {
         std::fs::write(src.join("temp.tmp"), "ignore me").unwrap();
         std::fs::write(src.join("node_modules/pkg/index.js"), "ignore me").unwrap();
 
-        let out_zip = dir.join("project.zip");
-        let (count, bytes) = zip_directory(&src, &out_zip, true).expect("Zip should succeed");
-        assert_eq!(count, 2);
-        assert!(bytes > 0);
-        assert!(out_zip.is_file());
+        let out_fast = dir.join("project_fast.zip");
+        let (count_fast, bytes_fast) =
+            zip_directory(&src, &out_fast, true, false).expect("Fast zip should succeed");
+        let out_best = dir.join("project_best.zip");
+        let (count_best, bytes_best) =
+            zip_directory(&src, &out_best, true, true).expect("Max zip should succeed");
+        assert_eq!(count_fast, 2);
+        assert_eq!(count_best, 2);
+        assert!(bytes_fast > 0);
+        assert!(bytes_best > 0 && bytes_best <= bytes_fast);
+        assert!(out_best.is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -421,3 +421,22 @@ pub struct RemoteEntry {
     pub size: u64,
     pub mod_time: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NearbyDevice {
+    pub ip: String,
+    pub port: u16,
+    pub device_name: String,
+    pub platform: String,
+    pub remote_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NearbyShareInfo {
+    pub device_name: String,
+    pub platform: String,
+    pub port: u16,
+    pub remote_count: usize,
+}

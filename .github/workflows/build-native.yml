@@ -24,12 +24,15 @@ jobs:
           - os: windows-latest
             rclone_target: win32-x64
             target: x86_64-pc-windows-msvc
+            bundles: nsis
           - os: macos-latest
             rclone_target: darwin-arm64
             target: aarch64-apple-darwin
+            bundles: dmg
           - os: macos-latest
             rclone_target: darwin-x64
             target: x86_64-apple-darwin
+            bundles: dmg
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -47,6 +50,14 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          key: ${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Cache rclone binary
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/binaries
+          key: rclone-${{ matrix.rclone_target }}-${{ hashFiles('scripts/download-rclone.mjs') }}
 
       - name: Install dependencies
         run: npm ci
@@ -55,7 +66,7 @@ jobs:
         run: node scripts/download-rclone.mjs ${{ matrix.rclone_target }}
 
       - name: Build Tauri desktop app
-        run: npm run tauri:build -- --target ${{ matrix.target }}
+        run: npm run tauri:build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Upload desktop installers
         uses: actions/upload-artifact@v4
@@ -63,7 +74,6 @@ jobs:
           name: autobackup-${{ matrix.rclone_target }}
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
-            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
           if-no-files-found: error
 
@@ -89,6 +99,19 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          key: aarch64-linux-android
+          cache-on-failure: true
+
+      - name: Cache Gradle & Android rclone binary
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            src-tauri/binaries
+          key: android-gradle-rclone-${{ hashFiles('scripts/download-rclone.mjs', 'src-tauri/Cargo.lock') }}
+          restore-keys: |
+            android-gradle-rclone-
 
       - name: Install dependencies
         run: npm ci
@@ -134,7 +157,11 @@ jobs:
           printf 'android.defaultConfig.versionCode = %s\n' "$VERSION_CODE" >> "$GRADLE_FILE"
           printf 'android.defaultConfig.versionName = "%s"\n' "$RELEASE_VERSION" >> "$GRADLE_FILE"
 
-          # Ensure AndroidManifest.xml grants network state and external storage permissions for file & folder syncs
+          # Enable parallel & cached Gradle builds for faster Android CI
+          mkdir -p ~/.gradle
+          printf 'org.gradle.parallel=true\norg.gradle.caching=true\norg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m\n' >> ~/.gradle/gradle.properties
+
+          # Ensure AndroidManifest.xml grants camera, Wi-Fi LAN discovery, and storage permissions
           MANIFEST_FILE="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
           node -e '
             const fs = require("fs");
@@ -142,6 +169,9 @@ jobs:
             let xml = fs.readFileSync(p, "utf8");
             const perms = [
               "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.ACCESS_WIFI_STATE",
+              "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+              "android.permission.CAMERA",
               "android.permission.READ_EXTERNAL_STORAGE",
               "android.permission.WRITE_EXTERNAL_STORAGE",
               "android.permission.READ_MEDIA_IMAGES",
