@@ -293,6 +293,8 @@ pub fn run() {
             commands::create_service,
             commands::delete_service,
             commands::rename_service,
+            commands::list_remote_entries,
+            commands::download_from_remote,
             commands::check_service_session,
             commands::refresh_all_sessions,
             commands::authorize_service_oauth,

@@ -1,6 +1,6 @@
 {
   "name": "autobackup",
-  "version": "3.0.4-5",
+  "version": "3.0.5",
   "description": "High-speed, low-resource native multi-service sync, move, and transfer engine for Windows, macOS, and Android",
   "private": true,
   "type": "module",

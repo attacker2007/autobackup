@@ -1,11 +1,16 @@
 import React, { useState } from "react";
 import {
+  ArrowUp,
+  Check,
   CheckCircle2,
   Cloud,
   CloudCog,
   Copy,
   Download,
   ExternalLink,
+  FileText,
+  Folder,
+  FolderDown,
   Lock,
   Pencil,
   Plus,
@@ -21,13 +26,20 @@ import { ActionMenu, type ActionMenuItem } from "../components/ActionMenu";
 import { ErrorCard } from "../components/ErrorCard";
 import { Hint } from "../components/Hint";
 import { useI18n } from "../i18n";
-import type { CreateCryptInput, PairingExport, ServiceRemote } from "../types";
+import type {
+  CreateCryptInput,
+  LocalDirListing,
+  PairingExport,
+  RemoteEntry,
+  ServiceRemote,
+} from "../types";
 import { formatBytes, formatTimestamp } from "../utils/format";
 
 interface ServicesViewProps {
   services: ServiceRemote[];
   loading: boolean;
   enabledPlugins: Set<string>;
+  platform?: string;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
@@ -102,6 +114,7 @@ export function ServicesView({
   services,
   loading,
   enabledPlugins,
+  platform,
   onRefresh,
   onNotify,
 }: ServicesViewProps) {
@@ -109,6 +122,8 @@ export function ServicesView({
   const hasVaultPlugin = enabledPlugins.has("crypt-vault");
   const hasPairingPlugin = enabledPlugins.has("qr-device-pairing");
   const hasCloudSyncPlugin = enabledPlugins.has("cloud-config-sync");
+  const hasExplorerPlugin = enabledPlugins.has("cloud-explorer");
+  const isAndroid = platform === "android" || /android/i.test(navigator.userAgent);
   const [modalOpen, setModalOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
@@ -125,6 +140,20 @@ export function ServicesView({
   const [checkingName, setCheckingName] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  const [explorer, setExplorer] = useState<{
+    remote: string;
+    path: string;
+    entries: RemoteEntry[];
+    loading: boolean;
+    downloadingPath: string | null;
+    error: string | null;
+  } | null>(null);
+  const [localPicker, setLocalPicker] = useState<{
+    listing: LocalDirListing | null;
+    loading: boolean;
+    error: string | null;
+    pendingDownload: { remote: string; remotePath: string; isDir: boolean };
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Encrypted Crypt Vault state
@@ -317,6 +346,86 @@ export function ServicesView({
     }
   };
 
+  const openCloudExplorer = async (remote: string, path = "") => {
+    setExplorer({
+      remote,
+      path,
+      entries: [],
+      loading: true,
+      downloadingPath: null,
+      error: null,
+    });
+    try {
+      const entries = await api.listRemoteEntries(remote, path);
+      setExplorer({
+        remote,
+        path,
+        entries,
+        loading: false,
+        downloadingPath: null,
+        error: null,
+      });
+    } catch (err) {
+      setExplorer({
+        remote,
+        path,
+        entries: [],
+        loading: false,
+        downloadingPath: null,
+        error: String(err),
+      });
+    }
+  };
+
+  const executeCloudDownload = async (
+    remote: string,
+    remotePath: string,
+    isDir: boolean,
+    localDest: string
+  ) => {
+    setExplorer((prev) =>
+      prev ? { ...prev, downloadingPath: remotePath || "__root__", error: null } : null
+    );
+    try {
+      const savedPath = await api.downloadFromRemote(remote, remotePath, isDir, localDest);
+      onNotify(`${t.services.downloadedTo}: ${savedPath}`);
+    } catch (err) {
+      setExplorer((prev) => (prev ? { ...prev, error: String(err) } : null));
+    } finally {
+      setExplorer((prev) => (prev ? { ...prev, downloadingPath: null } : null));
+    }
+  };
+
+  const startCloudDownload = async (remote: string, remotePath: string, isDir: boolean) => {
+    if (isAndroid) {
+      setLocalPicker({
+        listing: null,
+        loading: true,
+        error: null,
+        pendingDownload: { remote, remotePath, isDir },
+      });
+      try {
+        const listing = await api.listLocalEntries("/storage/emulated/0/Download").catch(() =>
+          api.listLocalEntries()
+        );
+        setLocalPicker((prev) => (prev ? { ...prev, listing, loading: false } : null));
+      } catch (err) {
+        setLocalPicker((prev) =>
+          prev ? { ...prev, loading: false, error: String(err) } : null
+        );
+      }
+      return;
+    }
+
+    try {
+      const folder = await api.pickFolder();
+      if (!folder) return;
+      await executeCloudDownload(remote, remotePath, isDir, folder);
+    } catch (err) {
+      setExplorer((prev) => (prev ? { ...prev, error: String(err) } : null));
+    }
+  };
+
   const handleRenameSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!renameTarget) return;
@@ -496,7 +605,17 @@ export function ServicesView({
                       </span>
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: 6 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {hasExplorerPlugin && (
+                      <button
+                        className="btn btn-primary btn-sm"
+                        onClick={() => openCloudExplorer(svc.name, "")}
+                        title={t.tooltips.browseCloud}
+                      >
+                        <FolderDown size={13} />
+                        {t.services.browseCloud}
+                      </button>
+                    )}
                     <button
                       className="btn btn-sm"
                       onClick={() => handleCheck(svc.name)}
@@ -564,6 +683,290 @@ export function ServicesView({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Cloud Explorer & Downloader Modal (cloud-explorer plugin) */}
+      {explorer && (
+        <div className="modal-backdrop" onClick={() => setExplorer(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title">
+                {t.services.explorerTitle}: {explorer.remote}
+              </h2>
+              <button className="icon-btn" onClick={() => setExplorer(null)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <ErrorCard
+              error={explorer.error}
+              onDismiss={() => setExplorer((prev) => (prev ? { ...prev, error: null } : null))}
+            />
+
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${explorer.path === "" ? "btn-primary" : ""}`}
+                onClick={() => openCloudExplorer(explorer.remote, "")}
+              >
+                {t.services.explorerRoot}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${
+                  explorer.path === "AutoBackup" || explorer.path.startsWith("AutoBackup/")
+                    ? "btn-primary"
+                    : ""
+                }`}
+                onClick={() => openCloudExplorer(explorer.remote, "AutoBackup")}
+              >
+                {t.services.explorerAutoBackup}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!explorer.path || explorer.loading}
+                onClick={() => {
+                  const parts = explorer.path.split("/").filter(Boolean);
+                  parts.pop();
+                  openCloudExplorer(explorer.remote, parts.join("/"));
+                }}
+              >
+                <ArrowUp size={13} />
+                {t.transfers.parentFolder}
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={explorer.loading}
+                onClick={() => openCloudExplorer(explorer.remote, explorer.path)}
+                title={t.tooltips.refresh}
+              >
+                <RefreshCw size={13} />
+              </button>
+            </div>
+
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 8 }}>
+              <code>
+                {explorer.remote}:/{explorer.path}
+              </code>
+            </div>
+
+            <div
+              style={{
+                maxHeight: 320,
+                overflowY: "auto",
+                border: "1px solid var(--border-color)",
+                borderRadius: "var(--radius-sm)",
+                background: "var(--bg-app)",
+                padding: 6,
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+              }}
+            >
+              {explorer.loading ? (
+                <div style={{ padding: 18, textAlign: "center", color: "var(--text-muted)" }}>
+                  {t.common.loading}
+                </div>
+              ) : explorer.entries.length === 0 ? (
+                <div style={{ padding: 18, textAlign: "center", color: "var(--text-muted)" }}>
+                  {t.services.explorerEmpty}
+                </div>
+              ) : (
+                explorer.entries.map((entry) => {
+                  const isBusy = explorer.downloadingPath === entry.path;
+                  return (
+                    <div
+                      key={entry.path}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-surface)",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="menu-item"
+                        style={{ flex: 1, minWidth: 0, padding: "2px 4px" }}
+                        onClick={() => {
+                          if (entry.isDir) {
+                            openCloudExplorer(explorer.remote, entry.path);
+                          }
+                        }}
+                      >
+                        {entry.isDir ? (
+                          <Folder size={15} style={{ flexShrink: 0, color: "var(--accent)" }} />
+                        ) : (
+                          <FileText size={15} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                        )}
+                        <span
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {entry.name}
+                        </span>
+                      </button>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                        {!entry.isDir && (
+                          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                            {formatBytes(entry.size)}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={explorer.downloadingPath !== null}
+                          onClick={() =>
+                            startCloudDownload(explorer.remote, entry.path, entry.isDir)
+                          }
+                          title={t.services.downloadItem}
+                        >
+                          <Download size={13} />
+                          {isBusy ? t.services.downloading : t.services.downloadItem}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="modal-footer">
+              <button type="button" className="btn" onClick={() => setExplorer(null)}>
+                {t.common.close}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={explorer.downloadingPath !== null || explorer.loading}
+                onClick={() => startCloudDownload(explorer.remote, explorer.path, true)}
+              >
+                <Download size={14} />
+                {explorer.downloadingPath === (explorer.path || "__root__")
+                  ? t.services.downloading
+                  : t.services.downloadFolder}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Android Local Destination Picker for Cloud Downloads */}
+      {localPicker && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 130 }}
+          onClick={() => setLocalPicker(null)}
+        >
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title">{t.transfers.browserFolderTitle}</h2>
+              <button className="icon-btn" onClick={() => setLocalPicker(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <ErrorCard
+              error={localPicker.error}
+              onDismiss={() => setLocalPicker((prev) => (prev ? { ...prev, error: null } : null))}
+            />
+            {localPicker.listing?.roots && (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+                {localPicker.listing.roots.map((r) => (
+                  <button
+                    key={r.path}
+                    type="button"
+                    className={`btn btn-sm ${
+                      localPicker.listing?.currentPath === r.path ? "btn-primary" : ""
+                    }`}
+                    onClick={async () => {
+                      setLocalPicker((prev) => (prev ? { ...prev, loading: true } : null));
+                      try {
+                        const listing = await api.listLocalEntries(r.path);
+                        setLocalPicker((prev) =>
+                          prev ? { ...prev, listing, loading: false, error: null } : null
+                        );
+                      } catch (err) {
+                        setLocalPicker((prev) =>
+                          prev ? { ...prev, loading: false, error: String(err) } : null
+                        );
+                      }
+                    }}
+                  >
+                    {r.name}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 8 }}>
+              <code>{localPicker.listing?.currentPath ?? "…"}</code>
+            </div>
+            <div
+              style={{
+                maxHeight: 240,
+                overflowY: "auto",
+                border: "1px solid var(--border-color)",
+                borderRadius: "var(--radius-sm)",
+                background: "var(--bg-app)",
+                padding: 6,
+              }}
+            >
+              {localPicker.listing?.entries
+                .filter((e) => e.isDir)
+                .map((entry) => (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    className="menu-item"
+                    onClick={async () => {
+                      setLocalPicker((prev) => (prev ? { ...prev, loading: true } : null));
+                      try {
+                        const listing = await api.listLocalEntries(entry.path);
+                        setLocalPicker((prev) =>
+                          prev ? { ...prev, listing, loading: false, error: null } : null
+                        );
+                      } catch (err) {
+                        setLocalPicker((prev) =>
+                          prev ? { ...prev, loading: false, error: String(err) } : null
+                        );
+                      }
+                    }}
+                  >
+                    <Folder size={15} style={{ color: "var(--accent)" }} />
+                    <span>{entry.name}</span>
+                  </button>
+                ))}
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn" onClick={() => setLocalPicker(null)}>
+                {t.transfers.cancel}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!localPicker.listing?.currentPath}
+                onClick={async () => {
+                  const dest = localPicker.listing?.currentPath;
+                  const dl = localPicker.pendingDownload;
+                  setLocalPicker(null);
+                  if (dest) {
+                    await executeCloudDownload(dl.remote, dl.remotePath, dl.isDir, dest);
+                  }
+                }}
+              >
+                <Check size={14} />
+                {t.transfers.selectThisFolder}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

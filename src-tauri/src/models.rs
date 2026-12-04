@@ -55,6 +55,8 @@ pub struct TransferJob {
     pub bw_limit: String,
     /// Optional versioned backup directory (e.g. "_versions") to keep deleted/overwritten files safe
     pub backup_dir: String,
+    #[serde(default)]
+    pub zip_before_upload: bool,
     pub last_run_at: Option<String>,
     pub next_run_at: Option<String>,
     pub last_status: String,
@@ -100,6 +102,8 @@ pub struct CreateJobInput {
     pub checkers: Option<u32>,
     pub bw_limit: Option<String>,
     pub backup_dir: Option<String>,
+    #[serde(default)]
+    pub zip_before_upload: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,4 +410,14 @@ pub struct LocalDirListing {
     pub parent_path: Option<String>,
     pub roots: Vec<LocalEntry>,
     pub entries: Vec<LocalEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mod_time: Option<String>,
 }

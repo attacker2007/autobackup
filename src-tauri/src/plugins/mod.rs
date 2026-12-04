@@ -108,6 +108,13 @@ impl PluginHost {
                 &["on_remote_added"],
             ),
             (
+                "cloud-explorer",
+                "Cloud Explorer & Downloader",
+                "Browse folders and backed-up files on any connected cloud service and download them straight to your device.",
+                "Connectivity",
+                &["on_remote_added"],
+            ),
+            (
                 "webhook-alerts",
                 "Webhook Alerts (Discord / Slack / ntfy)",
                 "Send real-time HTTP notifications when background jobs complete or fail.",

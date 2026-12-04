@@ -17,6 +17,7 @@ import type {
   PairingExport,
   PkceOAuthInput,
   PluginManifest,
+  RemoteEntry,
   ServiceRemote,
   SessionHealth,
   TransferJob,
@@ -59,6 +60,15 @@ export const api = {
   deleteService: (name: string) => invoke<void>("delete_service", { name }),
   renameService: (oldName: string, newName: string) =>
     invoke<void>("rename_service", { oldName, newName }),
+  listRemoteEntries: (remote: string, path: string) =>
+    invoke<RemoteEntry[]>("list_remote_entries", { remote, path }),
+  downloadFromRemote: (
+    remote: string,
+    remotePath: string,
+    isDir: boolean,
+    localDest: string
+  ) =>
+    invoke<string>("download_from_remote", { remote, remotePath, isDir, localDest }),
   checkServiceSession: (name: string) =>
     invoke<SessionHealth>("check_service_session", { name }),
   refreshAllSessions: () => invoke<ServiceRemote[]>("refresh_all_sessions"),

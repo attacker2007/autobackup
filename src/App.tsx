@@ -495,6 +495,7 @@ function AppShell({
             services={services}
             loading={loading}
             enabledPlugins={enabledPlugins}
+            platform={daemonStatus?.platform}
             onRefresh={refreshCore}
             onNotify={notify}
           />

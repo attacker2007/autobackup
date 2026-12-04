@@ -1,6 +1,6 @@
 use crate::models::{
     ActiveTransferItem, CreateCryptInput, DaemonStatus, DryRunResult, IntegrityResult, LiveStats,
-    TransferJob,
+    RemoteEntry, TransferJob,
 };
 use base64::Engine as _;
 use rand::Rng;
@@ -921,6 +921,145 @@ impl RcloneDaemon {
         Ok(())
     }
 
+    /// Lists folders and files at `remote:path` for the Cloud Explorer & Downloader plugin.
+    pub async fn list_remote_entries(
+        &self,
+        remote: &str,
+        path: &str,
+    ) -> Result<Vec<RemoteEntry>, String> {
+        self.ensure_running().await?;
+        let clean_remote = remote.trim().trim_end_matches(':');
+        let clean_path = path.trim().trim_start_matches('/').trim_end_matches('/');
+        let res = self
+            .rpc(
+                "operations/list",
+                json!({
+                    "fs": format!("{clean_remote}:"),
+                    "remote": clean_path,
+                    "opt": { "noMimeType": true }
+                }),
+            )
+            .await?;
+
+        let mut entries = Vec::new();
+        if let Some(arr) = res.get("list").and_then(|v| v.as_array()) {
+            for item in arr {
+                let name = item
+                    .get("Name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let item_path = item
+                    .get("Path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        if clean_path.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{clean_path}/{name}")
+                        }
+                    });
+                let is_dir = item
+                    .get("IsDir")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let size = item
+                    .get("Size")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                let mod_time = item
+                    .get("ModTime")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                entries.push(RemoteEntry {
+                    name,
+                    path: item_path,
+                    is_dir,
+                    size,
+                    mod_time,
+                });
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
+
+    /// Downloads a remote file or folder to a local destination directory.
+    pub async fn download_from_remote(
+        &self,
+        remote: &str,
+        remote_path: &str,
+        is_dir: bool,
+        local_dest: &str,
+    ) -> Result<String, String> {
+        let clean_remote = remote.trim().trim_end_matches(':');
+        let clean_path = remote_path.trim().trim_start_matches('/').trim_end_matches('/');
+        let norm_dest = normalize_local_path(local_dest);
+        if norm_dest.is_empty() {
+            return Err("Local destination folder is required".into());
+        }
+        let dest_dir = PathBuf::from(&norm_dest);
+        std::fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("Cannot create destination folder '{}': {e}", dest_dir.display()))?;
+
+        let leaf = clean_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(clean_remote);
+        let final_target = dest_dir.join(leaf);
+        let src_spec = format!("{clean_remote}:{clean_path}");
+
+        let mut cmd = Command::new(&self.binary_path);
+        apply_rclone_env(&mut cmd, &self.config_path);
+        if is_dir {
+            cmd.arg("copy")
+                .arg(&src_spec)
+                .arg(&final_target)
+                .arg("--config")
+                .arg(&self.config_path)
+                .arg("--fast-list")
+                .arg("--use-mmap");
+        } else {
+            cmd.arg("copyto")
+                .arg(&src_spec)
+                .arg(&final_target)
+                .arg("--config")
+                .arg(&self.config_path);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("Download failed to start: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Cloud download failed: {}",
+                stderr.lines().last().unwrap_or("unknown error")
+            ));
+        }
+
+        Ok(final_target.to_string_lossy().to_string())
+    }
+
     async fn obscure_secret(&self, plain: &str) -> Result<String, String> {
         let mut cmd = Command::new(&self.binary_path);
         apply_rclone_env(&mut cmd, &self.config_path);
@@ -1333,4 +1472,161 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Compresses a local directory into a standards-compliant Deflate `.zip` archive so folders
+/// with many small files upload as a single fast stream. Returns `(files_archived, zip_size_bytes)`.
+pub fn zip_directory(
+    source_dir: &Path,
+    dest_zip: &Path,
+    skip_smart_filters: bool,
+) -> Result<(u64, u64), String> {
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    struct CentralDirEntry {
+        name: Vec<u8>,
+        crc32: u32,
+        comp_size: u32,
+        uncomp_size: u32,
+        local_offset: u32,
+    }
+
+    if let Some(parent) = dest_zip.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create temp zip folder: {e}"))?;
+    }
+    let mut out = std::io::BufWriter::new(
+        std::fs::File::create(dest_zip)
+            .map_err(|e| format!("Failed to create zip archive: {e}"))?,
+    );
+
+    let mut central_dir: Vec<CentralDirEntry> = Vec::new();
+    let mut offset: u64 = 0;
+    let mut file_count: u64 = 0;
+    let mut stack = vec![source_dir.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("Failed reading folder '{}': {e}", dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+
+            if skip_smart_filters {
+                if name == "node_modules"
+                    || name == ".DS_Store"
+                    || name == "Thumbs.db"
+                    || name == "desktop.ini"
+                    || name.ends_with(".tmp")
+                    || name.starts_with("~$")
+                {
+                    continue;
+                }
+            }
+
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+
+            let rel = path
+                .strip_prefix(source_dir)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let name_bytes = rel.into_bytes();
+
+            let raw = std::fs::read(&path)
+                .map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+            let crc = crc32fast::hash(&raw);
+            let uncomp_size = raw.len() as u32;
+
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+            encoder
+                .write_all(&raw)
+                .map_err(|e| format!("Failed compressing '{}': {e}", path.display()))?;
+            let compressed = encoder
+                .finish()
+                .map_err(|e| format!("Failed finalizing compression: {e}"))?;
+            let comp_size = compressed.len() as u32;
+
+            let local_offset = offset as u32;
+            // Local file header (PK\x03\x04)
+            let mut hdr = Vec::with_capacity(30 + name_bytes.len());
+            hdr.extend_from_slice(&0x04034b50u32.to_le_bytes()); // signature
+            hdr.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
+            hdr.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+            hdr.extend_from_slice(&8u16.to_le_bytes()); // compression method: Deflate
+            hdr.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            hdr.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            hdr.extend_from_slice(&crc.to_le_bytes());
+            hdr.extend_from_slice(&comp_size.to_le_bytes());
+            hdr.extend_from_slice(&uncomp_size.to_le_bytes());
+            hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            hdr.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            hdr.extend_from_slice(&name_bytes);
+
+            out.write_all(&hdr).map_err(|e| e.to_string())?;
+            out.write_all(&compressed).map_err(|e| e.to_string())?;
+            offset += (hdr.len() + compressed.len()) as u64;
+
+            central_dir.push(CentralDirEntry {
+                name: name_bytes,
+                crc32: crc,
+                comp_size,
+                uncomp_size,
+                local_offset,
+            });
+            file_count += 1;
+        }
+    }
+
+    let cd_offset = offset as u32;
+    let mut cd_size: u32 = 0;
+    for entry in &central_dir {
+        let mut cd = Vec::with_capacity(46 + entry.name.len());
+        cd.extend_from_slice(&0x02014b50u32.to_le_bytes()); // central dir signature
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        cd.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        cd.extend_from_slice(&8u16.to_le_bytes()); // Deflate
+        cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        cd.extend_from_slice(&entry.crc32.to_le_bytes());
+        cd.extend_from_slice(&entry.comp_size.to_le_bytes());
+        cd.extend_from_slice(&entry.uncomp_size.to_le_bytes());
+        cd.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        cd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        cd.extend_from_slice(&entry.local_offset.to_le_bytes());
+        cd.extend_from_slice(&entry.name);
+        out.write_all(&cd).map_err(|e| e.to_string())?;
+        cd_size += cd.len() as u32;
+    }
+
+    // End of Central Directory (PK\x05\x06)
+    let count16 = central_dir.len().min(u16::MAX as usize) as u16;
+    let mut eocd = Vec::with_capacity(22);
+    eocd.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    eocd.extend_from_slice(&count16.to_le_bytes());
+    eocd.extend_from_slice(&count16.to_le_bytes());
+    eocd.extend_from_slice(&cd_size.to_le_bytes());
+    eocd.extend_from_slice(&cd_offset.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out.write_all(&eocd).map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+
+    let zip_bytes = std::fs::metadata(dest_zip).map(|m| m.len()).unwrap_or(0);
+    Ok((file_count, zip_bytes))
 }

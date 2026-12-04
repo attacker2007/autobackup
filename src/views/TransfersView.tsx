@@ -65,7 +65,7 @@ const EMPTY_FORM: CreateJobInput = {
   sourceRemote: "local",
   sourcePath: "",
   destRemote: "",
-  destPath: "",
+  destPath: "/AutoBackup/",
   mode: "sync",
   scheduleCron: "0 * * * *",
   enabled: true,
@@ -73,7 +73,13 @@ const EMPTY_FORM: CreateJobInput = {
   checkers: 16,
   bwLimit: "",
   backupDir: "",
+  zipBeforeUpload: false,
 };
+
+function defaultCloudDestPath(taskName: string): string {
+  const clean = taskName.trim().replace(/[\\:*?"<>|]/g, "_");
+  return clean ? `/AutoBackup/${clean}` : "/AutoBackup/";
+}
 
 export function TransfersView({
   jobs,
@@ -90,6 +96,7 @@ export function TransfersView({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<CreateJobInput>(EMPTY_FORM);
   const [customCronMode, setCustomCronMode] = useState(false);
+  const [destPathTouched, setDestPathTouched] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
@@ -112,11 +119,14 @@ export function TransfersView({
   const hasIntegrity = enabledPlugins.has("integrity-verifier");
 
   const openCreate = () => {
+    const defaultDest = services[0]?.name ?? "local";
     setEditingId(null);
     setForm({
       ...EMPTY_FORM,
-      destRemote: services[0]?.name ?? "local",
+      destRemote: defaultDest,
+      destPath: defaultDest === "local" ? "" : defaultCloudDestPath(""),
     });
+    setDestPathTouched(false);
     setCustomCronMode(false);
     setError(null);
     setModalOpen(true);
@@ -137,7 +147,9 @@ export function TransfersView({
       checkers: job.checkers,
       bwLimit: job.bwLimit,
       backupDir: job.backupDir,
+      zipBeforeUpload: job.zipBeforeUpload,
     });
+    setDestPathTouched(true);
     setCustomCronMode(
       Boolean(job.scheduleCron) && !SCHEDULE_PRESETS.some((p) => p.value === job.scheduleCron)
     );
@@ -465,6 +477,9 @@ export function TransfersView({
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <strong style={{ fontSize: 15 }}>{job.name}</strong>
                       <span className="badge badge-accent">{modeLabel(job.mode)}</span>
+                      {job.zipBeforeUpload && (
+                        <span className="badge">{t.transfers.zipBadge}</span>
+                      )}
                       <span className={statusBadgeClass(isRunning ? "running" : job.lastStatus)}>
                         {statusLabel}
                       </span>
@@ -679,7 +694,17 @@ export function TransfersView({
                     required
                     placeholder={t.transfers.jobNamePlaceholder}
                     value={form.name}
-                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      setForm((prev) => ({
+                        ...prev,
+                        name: nextName,
+                        destPath:
+                          !editingId && !destPathTouched && prev.destRemote !== "local"
+                            ? defaultCloudDestPath(nextName)
+                            : prev.destPath,
+                      }));
+                    }}
                   />
                 </div>
 
@@ -738,7 +763,19 @@ export function TransfersView({
                   <select
                     className="select"
                     value={form.destRemote}
-                    onChange={(e) => setForm({ ...form, destRemote: e.target.value })}
+                    onChange={(e) => {
+                      const nextRemote = e.target.value;
+                      setForm((prev) => ({
+                        ...prev,
+                        destRemote: nextRemote,
+                        destPath:
+                          !editingId && !destPathTouched
+                            ? nextRemote === "local"
+                              ? ""
+                              : defaultCloudDestPath(prev.name)
+                            : prev.destPath,
+                      }));
+                    }}
                   >
                     <option value="local">{t.transfers.localStorage}</option>
                     {services.map((s) => (
@@ -754,9 +791,14 @@ export function TransfersView({
                   <div className="input-row">
                     <input
                       className="input"
-                      placeholder={form.destRemote === "local" ? "D:/Backups" : "Backups/Photos"}
+                      placeholder={
+                        form.destRemote === "local" ? "D:/Backups" : "/AutoBackup/{taskname}"
+                      }
                       value={form.destPath}
-                      onChange={(e) => setForm({ ...form, destPath: e.target.value })}
+                      onChange={(e) => {
+                        setDestPathTouched(true);
+                        setForm({ ...form, destPath: e.target.value });
+                      }}
                     />
                     {form.destRemote === "local" && (
                       <button
@@ -880,6 +922,24 @@ export function TransfersView({
                     onChange={(e) => setForm({ ...form, backupDir: e.target.value })}
                   />
                 </div>
+
+                {form.sourceRemote === "local" && (
+                  <div className="field full">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(form.zipBeforeUpload)}
+                        onChange={(e) =>
+                          setForm({ ...form, zipBeforeUpload: e.target.checked })
+                        }
+                      />
+                      <span className="label-with-hint">
+                        <span>{t.transfers.zipBeforeUpload}</span>
+                        <Hint text={t.hints.zipBeforeUpload} />
+                      </span>
+                    </label>
+                  </div>
+                )}
 
                 <div className="field full">
                   <label className="checkbox-row">

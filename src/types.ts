@@ -14,6 +14,7 @@ export interface TransferJob {
   checkers: number;
   bwLimit: string;
   backupDir: string;
+  zipBeforeUpload: boolean;
   lastRunAt: string | null;
   nextRunAt: string | null;
   lastStatus: string;
@@ -35,6 +36,7 @@ export interface CreateJobInput {
   checkers?: number;
   bwLimit?: string;
   backupDir?: string;
+  zipBeforeUpload?: boolean;
 }
 
 export interface SessionHealth {
@@ -253,6 +255,14 @@ export interface LocalDirListing {
   parentPath: string | null;
   roots: LocalEntry[];
   entries: LocalEntry[];
+}
+
+export interface RemoteEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  modTime: string | null;
 }
 
 export interface JobPreflightEvent {

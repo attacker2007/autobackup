@@ -2,7 +2,7 @@
 mod tests {
     use crate::db::Database;
     use crate::engine::pairing::{export_pairing_bundle, import_pairing_bundle};
-    use crate::engine::rcd::{normalize_local_path, rename_remote_in_ini};
+    use crate::engine::rcd::{normalize_local_path, rename_remote_in_ini, zip_directory};
     use crate::models::{CreateJobInput, TransferMode, TransferRun};
     use crate::plugins::PluginHost;
     use crate::scheduler::{compute_next_run, validate_cron};
@@ -37,12 +37,14 @@ mod tests {
                     checkers: Some(16),
                     bw_limit: Some("25M".into()),
                     backup_dir: Some("_versions".into()),
+                    zip_before_upload: Some(true),
                 },
                 compute_next_run("0 2 * * *"),
             )
             .expect("Job should be created");
 
         assert_eq!(job.backup_dir, "_versions");
+        assert!(job.zip_before_upload);
         assert!(job.next_run_at.is_some());
         assert_eq!(db.list_jobs().unwrap().len(), 1);
 
@@ -120,6 +122,7 @@ mod tests {
                     checkers: Some(8),
                     bw_limit: None,
                     backup_dir: None,
+                    zip_before_upload: None,
                 },
                 compute_next_run("0 3 * * 0"),
             )
@@ -211,6 +214,7 @@ mod tests {
                     checkers: None,
                     bw_limit: None,
                     backup_dir: None,
+                    zip_before_upload: None,
                 },
                 None,
             )
@@ -280,6 +284,7 @@ mod tests {
 
         let catalog = host.catalog().await;
         assert!(catalog.iter().any(|p| p.id == "cloud-config-sync"));
+        assert!(catalog.iter().any(|p| p.id == "cloud-explorer"));
         assert!(catalog.iter().any(|p| p.id == "post-sync-verify"));
         assert!(catalog.iter().any(|p| p.id == "stale-job-watchdog"));
         assert!(catalog.iter().any(|p| p.id == "smart-filters"));
@@ -296,6 +301,26 @@ mod tests {
 
         host.delete_plugin("cloud-config-sync").await.unwrap();
         assert_eq!(host.list().await.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_directory_archives_files_and_respects_smart_filters() {
+        let dir = temp_dir("zip");
+        let src = dir.join("project");
+        std::fs::create_dir_all(src.join("src")).unwrap();
+        std::fs::create_dir_all(src.join("node_modules/pkg")).unwrap();
+        std::fs::write(src.join("README.md"), "hello world").unwrap();
+        std::fs::write(src.join("src/main.ts"), "console.log('ok');").unwrap();
+        std::fs::write(src.join("temp.tmp"), "ignore me").unwrap();
+        std::fs::write(src.join("node_modules/pkg/index.js"), "ignore me").unwrap();
+
+        let out_zip = dir.join("project.zip");
+        let (count, bytes) = zip_directory(&src, &out_zip, true).expect("Zip should succeed");
+        assert_eq!(count, 2);
+        assert!(bytes > 0);
+        assert!(out_zip.is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

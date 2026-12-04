@@ -134,6 +134,10 @@ impl Database {
             "ALTER TABLE jobs ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE jobs ADD COLUMN zip_before_upload INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(())
     }
 
@@ -170,7 +174,8 @@ impl Database {
             .prepare(
                 "SELECT id, name, source_remote, source_path, dest_remote, dest_path, mode,
                         schedule_cron, enabled, transfers, checkers, bw_limit, backup_dir,
-                        last_run_at, next_run_at, last_status, last_error, consecutive_failures, created_at
+                        last_run_at, next_run_at, last_status, last_error, consecutive_failures,
+                        created_at, zip_before_upload
                  FROM jobs ORDER BY created_at DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -192,6 +197,7 @@ impl Database {
                     checkers: row.get::<_, u32>(10)?,
                     bw_limit: row.get(11)?,
                     backup_dir: row.get(12)?,
+                    zip_before_upload: row.get::<_, i64>(19).unwrap_or(0) != 0,
                     last_run_at: row.get(13)?,
                     next_run_at: row.get(14)?,
                     last_status: row.get(15)?,
@@ -242,6 +248,7 @@ impl Database {
             checkers: input.checkers.unwrap_or(16).clamp(1, 64),
             bw_limit: input.bw_limit.unwrap_or_default().trim().to_string(),
             backup_dir: input.backup_dir.unwrap_or_default().trim().to_string(),
+            zip_before_upload: input.zip_before_upload.unwrap_or(false),
             last_run_at: None,
             next_run_at,
             last_status: "idle".into(),
@@ -254,8 +261,8 @@ impl Database {
         conn.execute(
             "INSERT INTO jobs (id, name, source_remote, source_path, dest_remote, dest_path, mode,
                                schedule_cron, enabled, transfers, checkers, bw_limit, backup_dir,
-                               last_run_at, next_run_at, last_status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                               zip_before_upload, last_run_at, next_run_at, last_status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 job.id,
                 job.name,
@@ -270,6 +277,7 @@ impl Database {
                 job.checkers,
                 job.bw_limit,
                 job.backup_dir,
+                if job.zip_before_upload { 1 } else { 0 },
                 job.last_run_at,
                 job.next_run_at,
                 job.last_status,
@@ -291,7 +299,7 @@ impl Database {
             "UPDATE jobs
              SET name = ?2, source_remote = ?3, source_path = ?4, dest_remote = ?5, dest_path = ?6,
                  mode = ?7, schedule_cron = ?8, enabled = ?9, transfers = ?10, checkers = ?11,
-                 bw_limit = ?12, backup_dir = ?13, next_run_at = ?14
+                 bw_limit = ?12, backup_dir = ?13, next_run_at = ?14, zip_before_upload = ?15
              WHERE id = ?1",
             params![
                 id,
@@ -316,6 +324,7 @@ impl Database {
                 input.bw_limit.unwrap_or_default().trim(),
                 input.backup_dir.unwrap_or_default().trim(),
                 next_run_at,
+                if input.zip_before_upload.unwrap_or(false) { 1 } else { 0 },
             ],
         )
         .map_err(|e| format!("Failed to update job: {e}"))?;

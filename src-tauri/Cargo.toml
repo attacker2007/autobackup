@@ -1,6 +1,6 @@
 [package]
 name = "autobackup"
-version = "3.0.4-5"
+version = "3.0.5"
 description = "High-speed, low-resource native multi-service sync, move, and transfer engine"
 authors = ["Abdulrahman Akram"]
 license = "MIT"
@@ -31,6 +31,8 @@ base64 = "0.22"
 sha2 = "0.10"
 chacha20poly1305 = "0.10"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+flate2 = "1"
+crc32fast = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

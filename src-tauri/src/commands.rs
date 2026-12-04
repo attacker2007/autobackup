@@ -6,8 +6,8 @@ use crate::engine::session::SessionManager;
 use crate::models::{
     AnalyticsSummary, AppSettings, CatalogPlugin, CreateCryptInput, CreateJobInput,
     CreateRemoteInput, DaemonStatus, DryRunResult, IntegrityResult, LiveStats, LocalDirListing,
-    LocalEntry, PairingExport, PkceOAuthInput, PluginManifest, ServiceRemote, SessionHealth,
-    TransferJob, TransferRun, UpdateInfo, UpdateProgress,
+    LocalEntry, PairingExport, PkceOAuthInput, PluginManifest, RemoteEntry, ServiceRemote,
+    SessionHealth, TransferJob, TransferRun, UpdateInfo, UpdateProgress,
 };
 use crate::plugins::PluginHost;
 use crate::scheduler::{compute_next_run, validate_cron, JobScheduler};
@@ -90,6 +90,9 @@ async fn validate_and_normalize_job_input(
 
     if is_local_dst && !input.dest_path.trim().is_empty() {
         input.dest_path = normalize_local_path(&input.dest_path);
+    } else if !is_local_dst && input.dest_path.trim().is_empty() {
+        let task_folder = input.name.trim().replace(['\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+        input.dest_path = format!("/AutoBackup/{task_folder}");
     }
 
     Ok(())
@@ -371,6 +374,29 @@ pub async fn rename_service(
     // Re-check renamed service so daemon & session status stay in sync
     let _ = state.sessions.check_remote(&new_clean).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn list_remote_entries(
+    state: State<'_, AppState>,
+    remote: String,
+    path: String,
+) -> Result<Vec<RemoteEntry>, String> {
+    state.daemon.list_remote_entries(&remote, &path).await
+}
+
+#[tauri::command]
+pub async fn download_from_remote(
+    state: State<'_, AppState>,
+    remote: String,
+    remote_path: String,
+    is_dir: bool,
+    local_dest: String,
+) -> Result<String, String> {
+    state
+        .daemon
+        .download_from_remote(&remote, &remote_path, is_dir, &local_dest)
+        .await
 }
 
 #[tauri::command]
