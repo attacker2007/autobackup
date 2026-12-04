@@ -1,7 +1,7 @@
 use crate::db::Database;
 use crate::engine::rcd::RcloneDaemon;
 use crate::engine::session::SessionManager;
-use crate::models::{TransferJob, TransferRun};
+use crate::models::{TaskProgress, TransferJob, TransferRun};
 use crate::plugins::PluginHost;
 use chrono::{DateTime, Local, Timelike, Utc};
 use cron::Schedule;
@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 struct ActiveRun {
-    rcd_job_id: u64,
+    rcd_job_id: Option<u64>,
     run_id: String,
     started_at: Instant,
     peak_speed_bps: f64,
@@ -63,6 +63,12 @@ impl JobScheduler {
     async fn emit_preflight(&self, payload: serde_json::Value) {
         if let Some(handle) = self.app_handle.read().await.as_ref() {
             let _ = handle.emit("job:preflight", payload);
+        }
+    }
+
+    pub async fn emit_task_progress(&self, progress: TaskProgress) {
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("task:progress", &progress);
         }
     }
 
@@ -149,20 +155,103 @@ impl JobScheduler {
         };
 
         // Pre-flight redundancy check: verify local source exists before spawning rclone
-        if (job.source_remote.trim().is_empty() || job.source_remote.eq_ignore_ascii_case("local"))
-            && !Path::new(&crate::engine::rcd::normalize_local_path(&job.source_path)).exists()
-        {
+        let is_local_src =
+            job.source_remote.trim().is_empty() || job.source_remote.eq_ignore_ascii_case("local");
+        let norm_src = if is_local_src {
+            crate::engine::rcd::normalize_local_path(&job.source_path)
+        } else {
+            job.source_path.clone()
+        };
+
+        if is_local_src && !Path::new(&norm_src).exists() {
             let err = format!("Source path does not exist: {}", job.source_path);
             self.record_preflight_failure(&job, &now_str, next_run.as_deref(), "failed", &err)
                 .await;
             return Err(err);
         }
 
+        // Register run as actively running IMMEDIATELY so UI shows "Currently running"
+        // throughout zipping, pre-flight scanning, storage verification, and transfer!
+        let run_id = Uuid::new_v4().to_string();
+        let run = TransferRun {
+            id: run_id.clone(),
+            job_id: job.id.clone(),
+            job_name: job.name.clone(),
+            mode: job.mode.as_str().to_string(),
+            source_label: job.source_fs(),
+            dest_label: job.dest_fs(),
+            status: "running".into(),
+            bytes_transferred: 0,
+            files_transferred: 0,
+            avg_speed_bps: 0.0,
+            peak_speed_bps: 0.0,
+            duration_ms: 0,
+            error_message: None,
+            started_at: now_str.clone(),
+            finished_at: None,
+        };
+        let _ = self.db.insert_run(&run);
+        let _ = self.db.record_job_outcome(
+            &job.id,
+            "running",
+            Some(&now_str),
+            next_run.as_deref(),
+            None,
+            false,
+            false,
+        );
+
+        {
+            let mut map = self.active.lock().await;
+            map.insert(
+                job.id.clone(),
+                ActiveRun {
+                    rcd_job_id: None,
+                    run_id: run_id.clone(),
+                    started_at: Instant::now(),
+                    peak_speed_bps: 0.0,
+                    temp_zip_path: None,
+                },
+            );
+        }
+
+        self.emit_jobs_updated().await;
+
+        let scheduler = Arc::clone(self);
+        let run_id_ret = run_id.clone();
+        tokio::spawn(async move {
+            scheduler
+                .execute_job_pipeline(job, run_id, norm_src, is_local_src, next_run, attempt)
+                .await;
+        });
+
+        Ok(run_id_ret)
+        })
+    }
+
+    async fn execute_job_pipeline(
+        self: Arc<Self>,
+        job: TransferJob,
+        run_id: String,
+        norm_src: String,
+        is_local_src: bool,
+        next_run: Option<String>,
+        attempt: u32,
+    ) {
+        let task_id = format!("job-{}", job.id);
+
         // On retry attempts, proactively refresh remote OAuth sessions before starting
         if attempt > 0 {
-            if !job.source_remote.trim().is_empty()
-                && !job.source_remote.eq_ignore_ascii_case("local")
-            {
+            self.emit_task_progress(TaskProgress {
+                task_id: task_id.clone(),
+                job_id: Some(job.id.clone()),
+                title: format!("Refreshing sessions: {}", job.name),
+                detail: "Refreshing cloud OAuth tokens before retry...".into(),
+                percent: None,
+                active: true,
+            })
+            .await;
+            if !is_local_src {
                 let _ = self.sessions.check_remote(&job.source_remote).await;
             }
             if !job.dest_remote.trim().is_empty() && !job.dest_remote.eq_ignore_ascii_case("local")
@@ -186,19 +275,9 @@ impl JobScheduler {
             None
         };
 
-        let is_local_src =
-            job.source_remote.trim().is_empty() || job.source_remote.eq_ignore_ascii_case("local");
-        let norm_src = if is_local_src {
-            crate::engine::rcd::normalize_local_path(&job.source_path)
-        } else {
-            job.source_path.clone()
-        };
-
         let mut transfer_job = job.clone();
-        let mut temp_zip_path: Option<std::path::PathBuf> = None;
 
         if job.zip_before_upload && is_local_src && Path::new(&norm_src).is_dir() {
-            // Compress the folder into a single .zip archive so many small files upload at full speed
             let safe_name: String = job
                 .name
                 .trim()
@@ -222,16 +301,65 @@ impl JobScheduler {
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join("tmp")
-                .join(zip_name);
+                .join(&zip_name);
+
+            {
+                let mut map = self.active.lock().await;
+                if let Some(a) = map.get_mut(&job.id) {
+                    a.temp_zip_path = Some(zip_dest.clone());
+                } else {
+                    return; // Stopped by user
+                }
+            }
+
+            let level_label = if use_max_compression {
+                "Max Compression (Level 9)"
+            } else {
+                "Fast ZIP"
+            };
+            self.emit_task_progress(TaskProgress {
+                task_id: task_id.clone(),
+                job_id: Some(job.id.clone()),
+                title: format!("Zipping: {} ({level_label})", job.name),
+                detail: "Scanning folder files...".into(),
+                percent: Some(0.0),
+                active: true,
+            })
+            .await;
 
             let src_dir = std::path::PathBuf::from(&norm_src);
             let zip_dest_clone = zip_dest.clone();
+            let handle_opt = self.app_handle.read().await.clone();
+            let prog_task_id = task_id.clone();
+            let prog_job_id = job.id.clone();
+            let prog_title = format!("Zipping: {} ({level_label})", job.name);
+
             let zip_res = tokio::task::spawn_blocking(move || {
-                crate::engine::rcd::zip_directory(
+                crate::engine::rcd::zip_directory_with_progress(
                     &src_dir,
                     &zip_dest_clone,
                     use_smart_filters,
                     use_max_compression,
+                    |done, total, rel| {
+                        if let Some(ref h) = handle_opt {
+                            let pct = if total > 0 {
+                                (done as f64 / total as f64) * 100.0
+                            } else {
+                                100.0
+                            };
+                            let _ = h.emit(
+                                "task:progress",
+                                &TaskProgress {
+                                    task_id: prog_task_id.clone(),
+                                    job_id: Some(prog_job_id.clone()),
+                                    title: prog_title.clone(),
+                                    detail: format!("{done} / {total} files — {rel}"),
+                                    percent: Some(pct),
+                                    active: true,
+                                },
+                            );
+                        }
+                    },
                 )
             })
             .await
@@ -241,73 +369,66 @@ impl JobScheduler {
             let (archived_files, zip_bytes) = match zip_res {
                 Ok(v) => v,
                 Err(err) => {
-                    let _ = std::fs::remove_file(&zip_dest);
-                    self.record_preflight_failure(&job, &now_str, next_run.as_deref(), "failed", &err)
+                    self.clear_task_progress(&task_id).await;
+                    self.abort_active_run(&job, &run_id, next_run.as_deref(), "failed", &err)
                         .await;
-                    return Err(err);
+                    return;
                 }
             };
 
-            if archived_files == 0 {
+            // Check if stopped while zipping
+            if !self.is_running(&job.id).await {
                 let _ = std::fs::remove_file(&zip_dest);
-                let run_id = Uuid::new_v4().to_string();
-                let run = TransferRun {
-                    id: run_id.clone(),
-                    job_id: job.id.clone(),
-                    job_name: job.name.clone(),
-                    mode: job.mode.as_str().to_string(),
-                    source_label: job.source_fs(),
-                    dest_label: job.dest_fs(),
-                    status: "up_to_date".into(),
-                    bytes_transferred: 0,
-                    files_transferred: 0,
-                    avg_speed_bps: 0.0,
-                    peak_speed_bps: 0.0,
-                    duration_ms: 0,
-                    error_message: None,
-                    started_at: now_str.clone(),
-                    finished_at: Some(now_str.clone()),
-                };
-                let _ = self.db.insert_run(&run);
-                let _ = self.db.record_job_outcome(
-                    &job.id,
-                    "up_to_date",
-                    Some(&now_str),
-                    next_run.as_deref(),
-                    None,
-                    true,
-                    false,
-                );
-                self.emit_jobs_updated().await;
-                self.emit_preflight(serde_json::json!({
-                    "jobId": job.id,
-                    "jobName": job.name,
-                    "status": "up_to_date",
-                    "filesToTransfer": 0,
-                    "bytesToTransfer": 0,
-                    "deletes": 0,
-                    "freeBytes": serde_json::Value::Null
-                }))
-                .await;
-                return Ok(run_id);
+                self.clear_task_progress(&task_id).await;
+                return;
             }
+
+            if archived_files == 0 {
+                self.clear_task_progress(&task_id).await;
+                self.finish_active_as_up_to_date(&job, &run_id, next_run.as_deref())
+                    .await;
+                return;
+            }
+
+            self.emit_task_progress(TaskProgress {
+                task_id: task_id.clone(),
+                job_id: Some(job.id.clone()),
+                title: format!("Checking storage: {}", job.name),
+                detail: format!(
+                    "Archive ready ({}, {archived_files} files) — checking free space...",
+                    format_human_bytes(zip_bytes)
+                ),
+                percent: None,
+                active: true,
+            })
+            .await;
 
             let free_bytes = self
                 .daemon
                 .about_dest_free(&job.dest_remote, &job.dest_path)
                 .await;
             if let Some(free) = free_bytes {
-                if zip_bytes > free {
-                    let _ = std::fs::remove_file(&zip_dest);
+                // If overwriting an existing archive (and no backup_dir), include its size in effective free space
+                let replaceable = if job.backup_dir.trim().is_empty() {
+                    self.daemon
+                        .dest_file_size(&job.dest_remote, &job.dest_path, &zip_name)
+                        .await
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let effective_free = free.saturating_add(replaceable);
+                if zip_bytes > effective_free {
                     let err = format!(
                         "Not enough storage on {}: need {} for zip archive, only {} available",
                         job.dest_fs(),
                         format_human_bytes(zip_bytes),
-                        format_human_bytes(free)
+                        format_human_bytes(effective_free)
                     );
-                    self.record_preflight_failure(
+                    self.clear_task_progress(&task_id).await;
+                    self.abort_active_run(
                         &job,
-                        &now_str,
+                        &run_id,
                         next_run.as_deref(),
                         "insufficient_space",
                         &err,
@@ -320,13 +441,14 @@ impl JobScheduler {
                         "filesToTransfer": 1,
                         "bytesToTransfer": zip_bytes,
                         "deletes": 0,
-                        "freeBytes": free
+                        "freeBytes": effective_free
                     }))
                     .await;
-                    return Err(err);
+                    return;
                 }
             }
 
+            self.clear_task_progress(&task_id).await;
             self.emit_preflight(serde_json::json!({
                 "jobId": job.id,
                 "jobName": job.name,
@@ -339,105 +461,83 @@ impl JobScheduler {
             .await;
 
             transfer_job.source_path = zip_dest.to_string_lossy().to_string();
-            // Always copy the temp zip archive (never delete the source directory in move mode)
             if transfer_job.mode == crate::models::TransferMode::Move {
                 transfer_job.mode = crate::models::TransferMode::Copy;
             }
-            temp_zip_path = Some(zip_dest);
-        } else if let Ok(est) = self.daemon.estimate_transfer(&job, use_smart_filters).await {
-            if est.files_to_transfer == 0 && est.bytes_to_transfer == 0 && est.deletes == 0 {
-                let run_id = Uuid::new_v4().to_string();
-                let run = TransferRun {
-                    id: run_id.clone(),
-                    job_id: job.id.clone(),
-                    job_name: job.name.clone(),
-                    mode: job.mode.as_str().to_string(),
-                    source_label: job.source_fs(),
-                    dest_label: job.dest_fs(),
-                    status: "up_to_date".into(),
-                    bytes_transferred: 0,
-                    files_transferred: 0,
-                    avg_speed_bps: 0.0,
-                    peak_speed_bps: 0.0,
-                    duration_ms: 0,
-                    error_message: None,
-                    started_at: now_str.clone(),
-                    finished_at: Some(now_str.clone()),
-                };
-                let _ = self.db.insert_run(&run);
-                let _ = self.db.record_job_outcome(
-                    &job.id,
-                    "up_to_date",
-                    Some(&now_str),
-                    next_run.as_deref(),
-                    None,
-                    true,
-                    false,
-                );
-                self.emit_jobs_updated().await;
+        } else {
+            self.emit_task_progress(TaskProgress {
+                task_id: task_id.clone(),
+                job_id: Some(job.id.clone()),
+                title: format!("Scanning: {}", job.name),
+                detail: "Checking changed files & destination storage...".into(),
+                percent: None,
+                active: true,
+            })
+            .await;
+
+            if let Ok(est) = self.daemon.estimate_transfer(&job, use_smart_filters).await {
+                if !self.is_running(&job.id).await {
+                    self.clear_task_progress(&task_id).await;
+                    return;
+                }
+                if est.files_to_transfer == 0 && est.bytes_to_transfer == 0 && est.deletes == 0 {
+                    self.clear_task_progress(&task_id).await;
+                    self.finish_active_as_up_to_date(&job, &run_id, next_run.as_deref())
+                        .await;
+                    return;
+                }
+
+                let free_bytes = self
+                    .daemon
+                    .about_dest_free(&job.dest_remote, &job.dest_path)
+                    .await;
+                if let Some(free) = free_bytes {
+                    if est.bytes_to_transfer > free {
+                        let err = format!(
+                            "Not enough storage on {}: need {}, only {} available",
+                            job.dest_fs(),
+                            format_human_bytes(est.bytes_to_transfer),
+                            format_human_bytes(free)
+                        );
+                        self.clear_task_progress(&task_id).await;
+                        self.abort_active_run(
+                            &job,
+                            &run_id,
+                            next_run.as_deref(),
+                            "insufficient_space",
+                            &err,
+                        )
+                        .await;
+                        self.emit_preflight(serde_json::json!({
+                            "jobId": job.id,
+                            "jobName": job.name,
+                            "status": "insufficient_space",
+                            "filesToTransfer": est.files_to_transfer,
+                            "bytesToTransfer": est.bytes_to_transfer,
+                            "deletes": est.deletes,
+                            "freeBytes": free
+                        }))
+                        .await;
+                        return;
+                    }
+                }
+
                 self.emit_preflight(serde_json::json!({
                     "jobId": job.id,
                     "jobName": job.name,
-                    "status": "up_to_date",
-                    "filesToTransfer": 0,
-                    "bytesToTransfer": 0,
-                    "deletes": 0,
-                    "freeBytes": serde_json::Value::Null
+                    "status": "starting",
+                    "filesToTransfer": est.files_to_transfer,
+                    "bytesToTransfer": est.bytes_to_transfer,
+                    "deletes": est.deletes,
+                    "freeBytes": free_bytes
                 }))
                 .await;
-                self.send_os_notification(
-                    &format!("Already synced: {}", job.name),
-                    "Everything is already up to date — nothing to transfer.",
-                )
-                .await;
-                return Ok(run_id);
             }
+            self.clear_task_progress(&task_id).await;
+        }
 
-            let free_bytes = self
-                .daemon
-                .about_dest_free(&job.dest_remote, &job.dest_path)
-                .await;
-            if let Some(free) = free_bytes {
-                if est.bytes_to_transfer > free {
-                    let err = format!(
-                        "Not enough storage on {}: need {}, only {} available",
-                        job.dest_fs(),
-                        format_human_bytes(est.bytes_to_transfer),
-                        format_human_bytes(free)
-                    );
-                    self.record_preflight_failure(
-                        &job,
-                        &now_str,
-                        next_run.as_deref(),
-                        "insufficient_space",
-                        &err,
-                    )
-                    .await;
-                    self.emit_preflight(serde_json::json!({
-                        "jobId": job.id,
-                        "jobName": job.name,
-                        "status": "insufficient_space",
-                        "filesToTransfer": est.files_to_transfer,
-                        "bytesToTransfer": est.bytes_to_transfer,
-                        "deletes": est.deletes,
-                        "freeBytes": free
-                    }))
-                    .await;
-                    return Err(err);
-                }
-            }
-
-            // Inform the user how much is about to be transferred (no action needed)
-            self.emit_preflight(serde_json::json!({
-                "jobId": job.id,
-                "jobName": job.name,
-                "status": "starting",
-                "filesToTransfer": est.files_to_transfer,
-                "bytesToTransfer": est.bytes_to_transfer,
-                "deletes": est.deletes,
-                "freeBytes": free_bytes
-            }))
-            .await;
+        if !self.is_running(&job.id).await {
+            return;
         }
 
         let rcd_job_id = match self
@@ -447,61 +547,21 @@ impl JobScheduler {
         {
             Ok(id) => id,
             Err(err) => {
-                if let Some(ref zp) = temp_zip_path {
-                    let _ = std::fs::remove_file(zp);
-                }
-                self.record_preflight_failure(&job, &now_str, next_run.as_deref(), "failed", &err)
+                self.abort_active_run(&job, &run_id, next_run.as_deref(), "failed", &err)
                     .await;
-                return Err(err);
+                return;
             }
         };
 
-        let run_id = Uuid::new_v4().to_string();
-
-        let run = TransferRun {
-            id: run_id.clone(),
-            job_id: job.id.clone(),
-            job_name: job.name.clone(),
-            mode: job.mode.as_str().to_string(),
-            source_label: job.source_fs(),
-            dest_label: job.dest_fs(),
-            status: "running".into(),
-            bytes_transferred: 0,
-            files_transferred: 0,
-            avg_speed_bps: 0.0,
-            peak_speed_bps: 0.0,
-            duration_ms: 0,
-            error_message: None,
-            started_at: now_str.clone(),
-            finished_at: None,
-        };
-
-        let _ = self.db.insert_run(&run);
-        let _ = self.db.record_job_outcome(
-            &job.id,
-            "running",
-            Some(&now_str),
-            next_run.as_deref(),
-            None,
-            false,
-            false,
-        );
-
         {
             let mut map = self.active.lock().await;
-            map.insert(
-                job.id.clone(),
-                ActiveRun {
-                    rcd_job_id,
-                    run_id: run_id.clone(),
-                    started_at: Instant::now(),
-                    peak_speed_bps: 0.0,
-                    temp_zip_path,
-                },
-            );
+            if let Some(a) = map.get_mut(&job.id) {
+                a.rcd_job_id = Some(rcd_job_id);
+            } else {
+                let _ = self.daemon.stop_job(rcd_job_id).await;
+                return;
+            }
         }
-
-        self.emit_jobs_updated().await;
 
         self.plugins
             .dispatch_hook(
@@ -516,16 +576,99 @@ impl JobScheduler {
             )
             .await;
 
-        // Spawn lightweight watcher for this specific job
-        let scheduler = Arc::clone(self);
-        tokio::spawn(async move {
-            scheduler
-                .watch_job_completion(job, run_id, rcd_job_id, attempt)
-                .await;
-        });
+        self.watch_job_completion(job, run_id, rcd_job_id, attempt)
+            .await;
+    }
 
-        Ok(run.id)
+    async fn clear_task_progress(&self, task_id: &str) {
+        self.emit_task_progress(TaskProgress {
+            task_id: task_id.to_string(),
+            job_id: None,
+            title: String::new(),
+            detail: String::new(),
+            percent: None,
+            active: false,
         })
+        .await;
+    }
+
+    async fn abort_active_run(
+        &self,
+        job: &TransferJob,
+        run_id: &str,
+        next_run: Option<&str>,
+        status: &str,
+        err: &str,
+    ) {
+        let removed = {
+            let mut map = self.active.lock().await;
+            map.remove(&job.id)
+        };
+        if let Some(zp) = removed.as_ref().and_then(|a| a.temp_zip_path.as_ref()) {
+            let _ = std::fs::remove_file(zp);
+        }
+        let duration_ms = removed
+            .map(|a| a.started_at.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let _ = self.db.finish_run(run_id, status, 0, 0, 0.0, 0.0, duration_ms, Some(err));
+        let _ = self.db.record_job_outcome(
+            &job.id,
+            status,
+            None,
+            next_run,
+            Some(err),
+            false,
+            true,
+        );
+        self.emit_jobs_updated().await;
+        self.send_os_notification(&format!("Backup failed: {}", job.name), err)
+            .await;
+    }
+
+    async fn finish_active_as_up_to_date(
+        &self,
+        job: &TransferJob,
+        run_id: &str,
+        next_run: Option<&str>,
+    ) {
+        let removed = {
+            let mut map = self.active.lock().await;
+            map.remove(&job.id)
+        };
+        if let Some(zp) = removed.as_ref().and_then(|a| a.temp_zip_path.as_ref()) {
+            let _ = std::fs::remove_file(zp);
+        }
+        let duration_ms = removed
+            .map(|a| a.started_at.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let _ = self
+            .db
+            .finish_run(run_id, "up_to_date", 0, 0, 0.0, 0.0, duration_ms, None);
+        let _ = self.db.record_job_outcome(
+            &job.id,
+            "up_to_date",
+            None,
+            next_run,
+            None,
+            true,
+            false,
+        );
+        self.emit_jobs_updated().await;
+        self.emit_preflight(serde_json::json!({
+            "jobId": job.id,
+            "jobName": job.name,
+            "status": "up_to_date",
+            "filesToTransfer": 0,
+            "bytesToTransfer": 0,
+            "deletes": 0,
+            "freeBytes": serde_json::Value::Null
+        }))
+        .await;
+        self.send_os_notification(
+            &format!("Already synced: {}", job.name),
+            "Everything is already up to date — nothing to transfer.",
+        )
+        .await;
     }
 
     async fn record_preflight_failure(
@@ -577,10 +720,13 @@ impl JobScheduler {
             map.remove(job_id)
         };
         if let Some(active) = removed {
-            let _ = self.daemon.stop_job(active.rcd_job_id).await;
+            if let Some(rcd_id) = active.rcd_job_id {
+                let _ = self.daemon.stop_job(rcd_id).await;
+            }
             if let Some(zp) = active.temp_zip_path {
                 let _ = std::fs::remove_file(zp);
             }
+            self.clear_task_progress(&format!("job-{job_id}")).await;
             let duration_ms = active.started_at.elapsed().as_millis() as u64;
             let _ = self.db.finish_run(
                 &active.run_id,

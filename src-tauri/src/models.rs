@@ -440,3 +440,14 @@ pub struct NearbyShareInfo {
     pub port: u16,
     pub remote_count: usize,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskProgress {
+    pub task_id: String,
+    pub job_id: Option<String>,
+    pub title: String,
+    pub detail: String,
+    pub percent: Option<f64>,
+    pub active: bool,
+}

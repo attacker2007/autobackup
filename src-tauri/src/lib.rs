@@ -329,6 +329,8 @@ pub fn run() {
             commands::get_update_status,
             commands::install_update_now,
             commands::list_local_entries,
+            commands::get_diagnostics_bundle,
+            commands::open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running AutoBackup");

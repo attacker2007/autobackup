@@ -8,7 +8,7 @@ use crate::models::{
     AnalyticsSummary, AppSettings, CatalogPlugin, CreateCryptInput, CreateJobInput,
     CreateRemoteInput, DaemonStatus, DryRunResult, IntegrityResult, LiveStats, LocalDirListing,
     LocalEntry, NearbyDevice, NearbyShareInfo, PairingExport, PkceOAuthInput, PluginManifest,
-    RemoteEntry, ServiceRemote, SessionHealth, TransferJob, TransferRun, UpdateInfo,
+    RemoteEntry, ServiceRemote, SessionHealth, TaskProgress, TransferJob, TransferRun, UpdateInfo,
     UpdateProgress,
 };
 use crate::plugins::PluginHost;
@@ -396,10 +396,40 @@ pub async fn download_from_remote(
     is_dir: bool,
     local_dest: String,
 ) -> Result<String, String> {
+    let task_id = format!("dl-{remote}-{remote_path}");
+    let leaf = remote_path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&remote);
     state
+        .scheduler
+        .emit_task_progress(TaskProgress {
+            task_id: task_id.clone(),
+            job_id: None,
+            title: format!("Downloading from {remote}"),
+            detail: format!("Downloading '{leaf}' to device..."),
+            percent: None,
+            active: true,
+        })
+        .await;
+    let res = state
         .daemon
         .download_from_remote(&remote, &remote_path, is_dir, &local_dest)
-        .await
+        .await;
+    state
+        .scheduler
+        .emit_task_progress(TaskProgress {
+            task_id,
+            job_id: None,
+            title: String::new(),
+            detail: String::new(),
+            percent: None,
+            active: false,
+        })
+        .await;
+    res
 }
 
 #[tauri::command]
@@ -740,4 +770,78 @@ pub async fn install_update_now(
             .await;
     });
     Ok(())
+}
+
+/// Returns a safe, redacted diagnostic report (no passwords, tokens, or private paths)
+/// for the in-app "Report a Problem" issue reporter.
+#[tauri::command]
+pub async fn get_diagnostics_bundle(state: State<'_, AppState>) -> Result<String, String> {
+    let status = state.daemon.status().await;
+    let plugins = state.plugins.list().await;
+    let enabled_plugins: Vec<String> = plugins
+        .into_iter()
+        .filter(|p| p.enabled)
+        .map(|p| format!("{}@{}", p.id, p.version))
+        .collect();
+    let recent_errors: Vec<String> = state
+        .db
+        .list_runs(15)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.status == "failed" || r.status == "insufficient_space")
+        .take(5)
+        .map(|r| {
+            format!(
+                "- [{}] {} ({}): {}",
+                r.started_at,
+                r.mode,
+                r.status,
+                r.error_message.unwrap_or_else(|| "no details".into())
+            )
+        })
+        .collect();
+
+    Ok(format!(
+        "### System Diagnostics\n\
+         - **App Version**: v{}\n\
+         - **Platform**: {} ({})\n\
+         - **Rclone Version**: {}\n\
+         - **Daemon Online**: {}\n\
+         - **Daemon Restarts**: {}\n\
+         - **Enabled Plugins**: {}\n\n\
+         ### Recent Failed Runs\n{}",
+        env!("CARGO_PKG_VERSION"),
+        status.platform,
+        std::env::consts::ARCH,
+        status.rclone_version.unwrap_or_else(|| "unknown".into()),
+        status.online,
+        status.restart_count,
+        if enabled_plugins.is_empty() {
+            "none".into()
+        } else {
+            enabled_plugins.join(", ")
+        },
+        if recent_errors.is_empty() {
+            "None recorded".into()
+        } else {
+            recent_errors.join("\n")
+        }
+    ))
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("Only http:// or https:// URLs can be opened".into());
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        open::that(trimmed).map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err("OPEN_IN_WEBVIEW".into())
+    }
 }

@@ -354,9 +354,10 @@ impl RcloneDaemon {
         Ok((used, total))
     }
 
-    /// Returns available free bytes on a destination (cloud remote or local path) if supported.
+    /// Returns fresh available free bytes on a destination (cloud remote or local path) if supported.
+    /// Runs an uncached `rclone about --json` query (falling back to RPC) and reconciles `free`
+    /// with `total - used` so freed space is immediately recognized.
     pub async fn about_dest_free(&self, dest_remote: &str, dest_path: &str) -> Option<u64> {
-        self.ensure_running().await.ok()?;
         let is_local = dest_remote.trim().is_empty() || dest_remote.eq_ignore_ascii_case("local");
         let fs = if is_local {
             let norm = normalize_local_path(dest_path);
@@ -374,13 +375,87 @@ impl RcloneDaemon {
             format!("{}:", dest_remote.trim().trim_end_matches(':'))
         };
 
-        let res = self.rpc("operations/about", json!({ "fs": fs })).await.ok()?;
-        if let Some(free) = res.get("free").and_then(|v| v.as_u64()) {
-            return Some(free);
+        // Prefer a fresh CLI `rclone about --json` so we never read stale cached quota from rcd
+        let mut cmd = Command::new(&self.binary_path);
+        apply_rclone_env(&mut cmd, &self.config_path);
+        cmd.arg("about")
+            .arg(&fs)
+            .arg("--json")
+            .arg("--config")
+            .arg(&self.config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let res = match cmd.output().await {
+            Ok(out) if out.status.success() => serde_json::from_slice::<Value>(&out.stdout).ok(),
+            _ => None,
+        };
+
+        let res = match res {
+            Some(v) => v,
+            None => {
+                self.ensure_running().await.ok()?;
+                self.rpc("operations/about", json!({ "fs": fs })).await.ok()?
+            }
+        };
+
+        let free_field = res.get("free").and_then(|v| v.as_u64());
+        let computed_free = match (
+            res.get("total").and_then(|v| v.as_u64()),
+            res.get("used").and_then(|v| v.as_u64()),
+        ) {
+            (Some(total), Some(used)) => Some(total.saturating_sub(used)),
+            _ => None,
+        };
+
+        match (free_field, computed_free) {
+            (Some(f), Some(c)) => Some(f.max(c)),
+            (Some(f), None) => Some(f),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
         }
-        let total = res.get("total").and_then(|v| v.as_u64())?;
-        let used = res.get("used").and_then(|v| v.as_u64())?;
-        Some(total.saturating_sub(used))
+    }
+
+    /// Returns the existing size (in bytes) of a single file on the destination, if it already exists.
+    /// Used so overwriting an existing archive doesn't falsely require 2x free space.
+    pub async fn dest_file_size(
+        &self,
+        dest_remote: &str,
+        dest_path: &str,
+        filename: &str,
+    ) -> Option<u64> {
+        let is_local = dest_remote.trim().is_empty() || dest_remote.eq_ignore_ascii_case("local");
+        if is_local {
+            let p = PathBuf::from(normalize_local_path(dest_path)).join(filename);
+            return std::fs::metadata(p).ok().map(|m| m.len());
+        }
+        self.ensure_running().await.ok()?;
+        let clean_remote = dest_remote.trim().trim_end_matches(':');
+        let clean_dir = dest_path.trim().trim_start_matches('/').trim_end_matches('/');
+        let rel = if clean_dir.is_empty() {
+            filename.to_string()
+        } else {
+            format!("{clean_dir}/{filename}")
+        };
+        let res = self
+            .rpc(
+                "operations/stat",
+                json!({
+                    "fs": format!("{clean_remote}:"),
+                    "remote": rel
+                }),
+            )
+            .await
+            .ok()?;
+        res.get("item")
+            .and_then(|i| i.get("Size"))
+            .and_then(|v| v.as_i64())
+            .filter(|&n| n > 0)
+            .map(|n| n as u64)
     }
 
     /// Fast pre-flight dry-run that returns exact planned files, bytes, and deletes.
@@ -930,7 +1005,7 @@ impl RcloneDaemon {
         self.ensure_running().await?;
         let clean_remote = remote.trim().trim_end_matches(':');
         let clean_path = path.trim().trim_start_matches('/').trim_end_matches('/');
-        let res = self
+        let res = match self
             .rpc(
                 "operations/list",
                 json!({
@@ -939,7 +1014,21 @@ impl RcloneDaemon {
                     "opt": { "noMimeType": true }
                 }),
             )
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                let lower = err.to_lowercase();
+                if !clean_path.is_empty()
+                    && (lower.contains("directory not found") || lower.contains("object not found"))
+                {
+                    return Err(format!(
+                        "Folder '/{clean_path}' does not exist yet on '{clean_remote}'. Run a backup job first or browse Root."
+                    ));
+                }
+                return Err(err);
+            }
+        };
 
         let mut entries = Vec::new();
         if let Some(arr) = res.get("list").and_then(|v| v.as_array()) {
@@ -1485,6 +1574,27 @@ pub fn zip_directory(
     skip_smart_filters: bool,
     max_compression: bool,
 ) -> Result<(u64, u64), String> {
+    zip_directory_with_progress(
+        source_dir,
+        dest_zip,
+        skip_smart_filters,
+        max_compression,
+        |_, _, _| {},
+    )
+}
+
+/// Compresses a local directory into a standards-compliant Deflate `.zip` archive with live
+/// per-file progress callbacks `(files_done, total_files, current_rel_path)`.
+pub fn zip_directory_with_progress<F>(
+    source_dir: &Path,
+    dest_zip: &Path,
+    skip_smart_filters: bool,
+    max_compression: bool,
+    mut on_progress: F,
+) -> Result<(u64, u64), String>
+where
+    F: FnMut(u64, u64, &str),
+{
     use flate2::write::DeflateEncoder;
     use flate2::Compression;
     use std::io::Write;
@@ -1497,6 +1607,39 @@ pub fn zip_directory(
         local_offset: u32,
     }
 
+    // Fast pre-pass to collect files so we can report accurate percentage progress
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    let mut stack = vec![source_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("Failed reading folder '{}': {e}", dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if skip_smart_filters
+                && (name == "node_modules"
+                    || name == ".DS_Store"
+                    || name == "Thumbs.db"
+                    || name == "desktop.ini"
+                    || name.ends_with(".tmp")
+                    || name.starts_with("~$"))
+            {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(source_dir)
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((path, rel));
+            }
+        }
+    }
+
+    let total_files = files.len() as u64;
     if let Some(parent) = dest_zip.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create temp zip folder: {e}"))?;
@@ -1509,89 +1652,67 @@ pub fn zip_directory(
     let mut central_dir: Vec<CentralDirEntry> = Vec::new();
     let mut offset: u64 = 0;
     let mut file_count: u64 = 0;
-    let mut stack = vec![source_dir.to_path_buf()];
+    let mut last_notify = Instant::now() - Duration::from_secs(1);
 
-    while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|e| format!("Failed reading folder '{}': {e}", dir.display()))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
+    for (path, rel) in files {
+        let name_bytes = rel.as_bytes().to_vec();
 
-            if skip_smart_filters {
-                if name == "node_modules"
-                    || name == ".DS_Store"
-                    || name == "Thumbs.db"
-                    || name == "desktop.ini"
-                    || name.ends_with(".tmp")
-                    || name.starts_with("~$")
-                {
-                    continue;
-                }
-            }
-
-            if path.is_dir() {
-                stack.push(path);
+        let raw = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(e) => {
+                tracing::warn!("Skipping unreadable/locked file '{}': {e}", path.display());
                 continue;
             }
-            if !path.is_file() {
-                continue;
-            }
+        };
+        let crc = crc32fast::hash(&raw);
+        let uncomp_size = raw.len() as u32;
 
-            let rel = path
-                .strip_prefix(source_dir)
-                .map_err(|e| e.to_string())?
-                .to_string_lossy()
-                .replace('\\', "/");
-            let name_bytes = rel.into_bytes();
+        let comp_level = if max_compression {
+            Compression::best()
+        } else {
+            Compression::fast()
+        };
+        let mut encoder = DeflateEncoder::new(Vec::new(), comp_level);
+        encoder
+            .write_all(&raw)
+            .map_err(|e| format!("Failed compressing '{}': {e}", path.display()))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| format!("Failed finalizing compression: {e}"))?;
+        let comp_size = compressed.len() as u32;
 
-            let raw = std::fs::read(&path)
-                .map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
-            let crc = crc32fast::hash(&raw);
-            let uncomp_size = raw.len() as u32;
+        let local_offset = offset as u32;
+        // Local file header (PK\x03\x04)
+        let mut hdr = Vec::with_capacity(30 + name_bytes.len());
+        hdr.extend_from_slice(&0x04034b50u32.to_le_bytes()); // signature
+        hdr.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
+        hdr.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        hdr.extend_from_slice(&8u16.to_le_bytes()); // compression method: Deflate
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        hdr.extend_from_slice(&crc.to_le_bytes());
+        hdr.extend_from_slice(&comp_size.to_le_bytes());
+        hdr.extend_from_slice(&uncomp_size.to_le_bytes());
+        hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        hdr.extend_from_slice(&name_bytes);
 
-            let comp_level = if max_compression {
-                Compression::best()
-            } else {
-                Compression::fast()
-            };
-            let mut encoder = DeflateEncoder::new(Vec::new(), comp_level);
-            encoder
-                .write_all(&raw)
-                .map_err(|e| format!("Failed compressing '{}': {e}", path.display()))?;
-            let compressed = encoder
-                .finish()
-                .map_err(|e| format!("Failed finalizing compression: {e}"))?;
-            let comp_size = compressed.len() as u32;
+        out.write_all(&hdr).map_err(|e| e.to_string())?;
+        out.write_all(&compressed).map_err(|e| e.to_string())?;
+        offset += (hdr.len() + compressed.len()) as u64;
 
-            let local_offset = offset as u32;
-            // Local file header (PK\x03\x04)
-            let mut hdr = Vec::with_capacity(30 + name_bytes.len());
-            hdr.extend_from_slice(&0x04034b50u32.to_le_bytes()); // signature
-            hdr.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
-            hdr.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
-            hdr.extend_from_slice(&8u16.to_le_bytes()); // compression method: Deflate
-            hdr.extend_from_slice(&0u16.to_le_bytes()); // mod time
-            hdr.extend_from_slice(&0u16.to_le_bytes()); // mod date
-            hdr.extend_from_slice(&crc.to_le_bytes());
-            hdr.extend_from_slice(&comp_size.to_le_bytes());
-            hdr.extend_from_slice(&uncomp_size.to_le_bytes());
-            hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            hdr.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            hdr.extend_from_slice(&name_bytes);
+        central_dir.push(CentralDirEntry {
+            name: name_bytes,
+            crc32: crc,
+            comp_size,
+            uncomp_size,
+            local_offset,
+        });
+        file_count += 1;
 
-            out.write_all(&hdr).map_err(|e| e.to_string())?;
-            out.write_all(&compressed).map_err(|e| e.to_string())?;
-            offset += (hdr.len() + compressed.len()) as u64;
-
-            central_dir.push(CentralDirEntry {
-                name: name_bytes,
-                crc32: crc,
-                comp_size,
-                uncomp_size,
-                local_offset,
-            });
-            file_count += 1;
+        if file_count == total_files || last_notify.elapsed() >= Duration::from_millis(150) {
+            last_notify = Instant::now();
+            on_progress(file_count, total_files, &rel);
         }
     }
 

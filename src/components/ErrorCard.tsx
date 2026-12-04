@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronUp, X } from "lucide-react";
+import { AlertTriangle, Bug, ChevronDown, ChevronUp, X } from "lucide-react";
 import { diagnoseError } from "../utils/errors";
 import { useI18n } from "../i18n";
 
@@ -36,14 +36,29 @@ export function ErrorCard({
         ))}
       </ol>
 
-      <button
-        type="button"
-        className="error-details-toggle"
-        onClick={() => setShowRaw((v) => !v)}
-      >
-        {showRaw ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-        <span>{t.common.technicalDetails}</span>
-      </button>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="error-details-toggle"
+          onClick={() => setShowRaw((v) => !v)}
+        >
+          {showRaw ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          <span>{t.common.technicalDetails}</span>
+        </button>
+
+        <button
+          type="button"
+          className="error-details-toggle"
+          onClick={() =>
+            window.dispatchEvent(
+              new CustomEvent("autobackup:report-issue", { detail: { error: info.raw } })
+            )
+          }
+        >
+          <Bug size={13} />
+          <span>{t.common.reportProblem}</span>
+        </button>
+      </div>
 
       {showRaw && <pre className="error-raw">{info.raw}</pre>}
     </div>

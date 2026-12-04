@@ -280,6 +280,15 @@ export interface NearbyShareInfo {
   remoteCount: number;
 }
 
+export interface TaskProgress {
+  taskId: string;
+  jobId: string | null;
+  title: string;
+  detail: string;
+  percent: number | null;
+  active: boolean;
+}
+
 export interface JobPreflightEvent {
   jobId: string;
   jobName: string;

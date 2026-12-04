@@ -524,16 +524,26 @@ export function TransfersView({
                         alignItems: "center",
                       }}
                     >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          color: isRunning ? "var(--accent)" : undefined,
+                          fontWeight: isRunning ? 600 : undefined,
+                        }}
+                      >
                         <Clock size={12} />
                         {t.transfers.lastRun}:{" "}
-                        {job.lastRunAt
-                          ? `${formatTimestamp(job.lastRunAt, locale)}${
-                              formatRelativeTime(job.lastRunAt, locale)
-                                ? ` (${formatRelativeTime(job.lastRunAt, locale)})`
-                                : ""
-                            }`
-                          : t.transfers.neverRan}
+                        {isRunning
+                          ? t.transfers.currentlyRunning
+                          : job.lastRunAt
+                            ? `${formatTimestamp(job.lastRunAt, locale)}${
+                                formatRelativeTime(job.lastRunAt, locale)
+                                  ? ` (${formatRelativeTime(job.lastRunAt, locale)})`
+                                  : ""
+                              }`
+                            : t.transfers.neverRan}
                       </span>
                       <span
                         style={{

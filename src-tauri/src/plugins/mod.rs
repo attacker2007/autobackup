@@ -35,6 +35,9 @@ impl PluginHost {
     }
 
     pub async fn reload(&self) -> Result<Vec<PluginManifest>, String> {
+        // Automatically migrate obsolete legacy official plugins into their consolidated v2 suites
+        self.migrate_legacy_plugins();
+
         let mut found = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.plugins_dir) {
             for entry in entries.flatten() {
@@ -57,32 +60,67 @@ impl PluginHost {
         Ok(found)
     }
 
-    pub async fn list(&self) -> Vec<PluginManifest> {
-        self.manifests.read().await.clone()
-    }
+    /// Migrates obsolete pre-v3.0.6 official plugin folders into their merged v2 suite
+    /// while leaving custom user webhook plugins untouched.
+    fn migrate_legacy_plugins(&self) {
+        let legacy_map: &[(&str, &str)] = &[
+            ("dry-run-preview", "transfer-safety-suite"),
+            ("integrity-verifier", "transfer-safety-suite"),
+            ("post-sync-verify", "transfer-safety-suite"),
+            ("qr-device-pairing", "device-sync-hub"),
+            ("cloud-config-sync", "device-sync-hub"),
+            ("webhook-alerts", "alerts-watchdog"),
+            ("stale-job-watchdog", "alerts-watchdog"),
+            ("smart-filters", "smart-optimizer"),
+            ("bandwidth-scheduler", "smart-optimizer"),
+            ("retention-pruner", "storage-saver"),
+            ("max-compression", "storage-saver"),
+        ];
 
-    pub async fn is_enabled(&self, plugin_id: &str) -> bool {
-        let manifests = self.manifests.read().await;
-        let has = |id: &str| manifests.iter().any(|p| p.id == id && p.enabled);
-        if has(plugin_id) {
-            return true;
-        }
-        // Backward-compatible mapping from legacy plugin IDs to consolidated v2 suites
-        match plugin_id {
-            "dry-run-preview" | "integrity-verifier" | "post-sync-verify" => {
-                has("transfer-safety-suite")
+        let catalog_defs = Self::catalog_defs();
+
+        for (legacy_id, suite_id) in legacy_map {
+            let legacy_dir = self.plugins_dir.join(legacy_id);
+            let legacy_manifest_path = legacy_dir.join("plugin.json");
+            if !legacy_manifest_path.is_file() {
+                continue;
             }
-            "qr-device-pairing" | "cloud-config-sync" => has("device-sync-hub"),
-            "webhook-alerts" | "stale-job-watchdog" => has("alerts-watchdog"),
-            "smart-filters" | "bandwidth-scheduler" => has("smart-optimizer"),
-            "retention-pruner" | "max-compression" => has("storage-saver"),
-            _ => false,
+            let Ok(raw) = std::fs::read_to_string(&legacy_manifest_path) else {
+                continue;
+            };
+            let Ok(legacy) = serde_json::from_str::<PluginManifest>(&raw) else {
+                continue;
+            };
+            // Never remove custom user webhook plugins
+            if legacy.webhook_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                continue;
+            }
+
+            let suite_manifest_path = self.plugins_dir.join(suite_id).join("plugin.json");
+            if !suite_manifest_path.is_file() {
+                if let Some((id, name, version, desc, _cat, hooks)) =
+                    catalog_defs.iter().find(|d| d.0 == *suite_id)
+                {
+                    let migrated = PluginManifest {
+                        id: (*id).into(),
+                        name: (*name).into(),
+                        version: (*version).into(),
+                        description: (*desc).into(),
+                        author: Some("AutoBackup Official".into()),
+                        hooks: hooks.iter().map(|h| (*h).into()).collect(),
+                        enabled: legacy.enabled,
+                        entry: None,
+                        webhook_url: None,
+                    };
+                    let _ = self.save_manifest(&migrated);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&legacy_dir);
         }
     }
 
-    pub async fn catalog(&self) -> Vec<CatalogPlugin> {
-        let installed = self.manifests.read().await;
-        let defs: &[(&str, &str, &str, &str, &str, &[&str])] = &[
+    fn catalog_defs() -> &'static [(&'static str, &'static str, &'static str, &'static str, &'static str, &'static [&'static str])] {
+        &[
             (
                 "transfer-safety-suite",
                 "Safety & Verification Suite",
@@ -139,9 +177,36 @@ impl PluginHost {
                 "Security",
                 &["on_remote_added"],
             ),
-        ];
+        ]
+    }
 
-        defs.iter()
+    pub async fn list(&self) -> Vec<PluginManifest> {
+        self.manifests.read().await.clone()
+    }
+
+    pub async fn is_enabled(&self, plugin_id: &str) -> bool {
+        let manifests = self.manifests.read().await;
+        let has = |id: &str| manifests.iter().any(|p| p.id == id && p.enabled);
+        if has(plugin_id) {
+            return true;
+        }
+        // Backward-compatible mapping from legacy plugin IDs to consolidated v2 suites
+        match plugin_id {
+            "dry-run-preview" | "integrity-verifier" | "post-sync-verify" => {
+                has("transfer-safety-suite")
+            }
+            "qr-device-pairing" | "cloud-config-sync" => has("device-sync-hub"),
+            "webhook-alerts" | "stale-job-watchdog" => has("alerts-watchdog"),
+            "smart-filters" | "bandwidth-scheduler" => has("smart-optimizer"),
+            "retention-pruner" | "max-compression" => has("storage-saver"),
+            _ => false,
+        }
+    }
+
+    pub async fn catalog(&self) -> Vec<CatalogPlugin> {
+        let installed = self.manifests.read().await;
+        Self::catalog_defs()
+            .iter()
             .map(|(id, name, version, desc, cat, hooks)| {
                 let existing = installed.iter().find(|p| p.id == *id);
                 CatalogPlugin {

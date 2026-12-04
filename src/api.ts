@@ -22,6 +22,7 @@ import type {
   RemoteEntry,
   ServiceRemote,
   SessionHealth,
+  TaskProgress,
   TransferJob,
   TransferRun,
   UpdateInfo,
@@ -41,6 +42,8 @@ export const api = {
     listen("services:updated", () => cb()),
   onJobPreflight: (cb: (info: JobPreflightEvent) => void): Promise<UnlistenFn> =>
     listen<JobPreflightEvent>("job:preflight", (event) => cb(event.payload)),
+  onTaskProgress: (cb: (progress: TaskProgress) => void): Promise<UnlistenFn> =>
+    listen<TaskProgress>("task:progress", (event) => cb(event.payload)),
   onUpdateStatus: (cb: (status: UpdateProgress) => void): Promise<UnlistenFn> =>
     listen<UpdateProgress>("update:status", (event) => cb(event.payload)),
 
@@ -123,6 +126,8 @@ export const api = {
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
   getUpdateStatus: () => invoke<UpdateProgress>("get_update_status"),
   installUpdateNow: (force = false) => invoke<void>("install_update_now", { force }),
+  getDiagnosticsBundle: () => invoke<string>("get_diagnostics_bundle"),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
   // Native File/Folder Picker & Cross-Platform Local Browser
   listLocalEntries: (path?: string) =>

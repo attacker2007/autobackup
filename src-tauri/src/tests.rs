@@ -334,4 +334,23 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn legacy_plugins_auto_migrate_to_v2_suites() {
+        let dir = temp_dir("legacy_mig");
+        let legacy_dir = dir.join("plugins").join("qr-device-pairing");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_dir.join("plugin.json"),
+            r#"{"id":"qr-device-pairing","name":"Old QR","version":"1.0.0","description":"Old","author":"AutoBackup","hooks":[],"enabled":true,"entry":null,"webhookUrl":null}"#,
+        )
+        .unwrap();
+
+        let host = PluginHost::new(&dir);
+        let list = host.reload().await.unwrap();
+        assert!(!legacy_dir.exists(), "Legacy plugin folder should be cleaned up");
+        assert!(list.iter().any(|p| p.id == "device-sync-hub" && p.enabled && p.version == "2.0.0"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

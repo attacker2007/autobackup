@@ -36,6 +36,52 @@ export function diagnoseError(err: unknown): ErrorGuidance {
     };
   }
 
+  if (lower.includes("not enough storage") || lower.includes("storagequotaexceeded") || lower.includes("quota exceeded") || lower.includes("insufficient_space")) {
+    return {
+      title: "Not enough storage space at destination",
+      steps: [
+        "Free up space on the destination cloud or local drive (on Google Drive, remember to also empty the Trash so freed space counts immediately).",
+        "Enable the 'Ultra-Compact Archiver & Retention' plugin and turn on 'Zip folder before uploading' to shrink your backup size.",
+        "Open Services and click 'Verify Session' to confirm your updated available storage, then run the job again.",
+      ],
+      raw,
+    };
+  }
+
+  if (lower.includes("project_number") || lower.includes("google cloud storage") || lower.includes("storage.googleapis") || (lower.includes("bucket") && lower.includes("403"))) {
+    return {
+      title: "Google Cloud Storage could not be browsed",
+      steps: [
+        "Google Cloud Storage requires your GCP Project Number (project_number) in the service config to list buckets at the root.",
+        "Ensure your Google account or service account has the 'Storage Object Viewer' / 'Storage Admin' IAM role on the bucket.",
+        "If you meant personal Google Drive instead of Google Cloud Storage, connect the 'Google Drive' provider in Services.",
+      ],
+      raw,
+    };
+  }
+
+  if (lower.includes("does not exist yet") || lower.includes("directory not found") || lower.includes("source path does not exist")) {
+    return {
+      title: "Folder or file path not found",
+      steps: [
+        "If browsing '/AutoBackup' on a cloud service, run a backup job first so the folder is created, or click 'Root' to browse existing folders.",
+        "If creating or running a job, verify the local file/folder still exists and hasn't been moved or renamed.",
+      ],
+      raw,
+    };
+  }
+
+  if (lower.includes("403") || lower.includes("forbidden") || lower.includes("insufficientpermissions")) {
+    return {
+      title: "Cloud access forbidden (HTTP 403)",
+      steps: [
+        "Your cloud account or OAuth token does not have permission to read or list this folder/bucket.",
+        "Open Services, click 'Verify Session', or reconnect the service with full read/write permissions.",
+      ],
+      raw,
+    };
+  }
+
   if (lower.includes("oauth") || lower.includes("token") || lower.includes("401") || lower.includes("invalid_grant") || lower.includes("unauthorized") || lower.includes("mobile intent")) {
     return {
       title: "Cloud authentication needs attention",

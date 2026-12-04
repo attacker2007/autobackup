@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowLeftRight, BarChart3, Cloud, Download, Settings, ShieldCheck, X } from "lucide-react";
+import { ArrowLeftRight, BarChart3, Bug, Cloud, Download, Loader2, Settings, ShieldCheck, X } from "lucide-react";
 import { api } from "./api";
 import { PermissionsModal } from "./components/PermissionsModal";
+import { ReportIssueModal } from "./components/ReportIssueModal";
 import { I18nProvider, useI18n } from "./i18n";
 import type { Locale } from "./i18n/locales";
 import type {
@@ -12,6 +13,7 @@ import type {
   LiveStats,
   PluginManifest,
   ServiceRemote,
+  TaskProgress,
   TransferJob,
   TransferRun,
   UpdateInfo,
@@ -81,6 +83,9 @@ function AppShell({
   const [liveStats, setLiveStats] = useState<LiveStats>(DEFAULT_LIVE_STATS);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [activeTasks, setActiveTasks] = useState<Record<string, TaskProgress>>({});
+  const [reportIssueOpen, setReportIssueOpen] = useState(false);
+  const [reportIssueError, setReportIssueError] = useState<string | null>(null);
   const [dismissedUpdate, setDismissedUpdate] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState<boolean>(() => {
     try {
@@ -182,7 +187,15 @@ function AppShell({
     let unlistenJobs: (() => void) | undefined;
     let unlistenServices: (() => void) | undefined;
     let unlistenPreflight: (() => void) | undefined;
+    let unlistenTaskProgress: (() => void) | undefined;
     let unlistenUpdate: (() => void) | undefined;
+
+    const onReportIssue = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ error?: string }>).detail;
+      setReportIssueError(detail?.error ?? null);
+      setReportIssueOpen(true);
+    };
+    window.addEventListener("autobackup:report-issue", onReportIssue);
 
     api
       .onLiveStats((stats) => {
@@ -234,6 +247,23 @@ function AppShell({
       .catch(() => {});
 
     api
+      .onTaskProgress((prog) => {
+        setActiveTasks((prev) => {
+          const next = { ...prev };
+          if (!prog.active) {
+            delete next[prog.taskId];
+          } else {
+            next[prog.taskId] = prog;
+          }
+          return next;
+        });
+      })
+      .then((fn) => {
+        unlistenTaskProgress = fn;
+      })
+      .catch(() => {});
+
+    api
       .onUpdateStatus((status) => {
         setUpdateProgress(status);
         if (
@@ -251,10 +281,12 @@ function AppShell({
       .catch(() => {});
 
     return () => {
+      window.removeEventListener("autobackup:report-issue", onReportIssue);
       unlistenStats?.();
       unlistenJobs?.();
       unlistenServices?.();
       unlistenPreflight?.();
+      unlistenTaskProgress?.();
       unlistenUpdate?.();
     };
   }, [
@@ -372,11 +404,82 @@ function AppShell({
           <div style={{ color: "var(--text-muted)" }}>
             {isBusy ? formatSpeed(liveStats.speedBps) : daemonStatus?.rcloneVersion ?? "v3.0"}
           </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            style={{ width: "100%", marginTop: 4 }}
+            onClick={() => {
+              setReportIssueError(null);
+              setReportIssueOpen(true);
+            }}
+          >
+            <Bug size={13} />
+            {t.common.reportProblem}
+          </button>
         </div>
       </aside>
 
       {/* Main Content */}
       <main className="main-content">
+        {/* Live Background Activity Progress (Zipping, Scanning, Storage Check, Downloads) */}
+        {Object.values(activeTasks).length > 0 && (
+          <div className="stack" style={{ marginBottom: 14 }}>
+            {Object.values(activeTasks).map((task) => (
+              <div
+                key={task.taskId}
+                className="card"
+                style={{
+                  padding: "12px 14px",
+                  borderColor: "var(--accent)",
+                  background: "var(--accent-soft)",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    marginBottom: 4,
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 600, fontSize: 13 }}>
+                    <Loader2 size={14} />
+                    {task.title}
+                  </span>
+                  {task.percent != null && (
+                    <span className="badge badge-accent">{Math.round(task.percent)}%</span>
+                  )}
+                </div>
+                {task.detail && (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      marginBottom: 6,
+                    }}
+                  >
+                    {task.detail}
+                  </div>
+                )}
+                <div className="progress-track">
+                  <div
+                    className="progress-fill"
+                    style={{
+                      width:
+                        task.percent != null
+                          ? `${Math.min(100, Math.max(2, task.percent))}%`
+                          : "45%",
+                    }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
         {(() => {
           const stage = updateProgress?.stage ?? "idle";
           const showBanner =
@@ -531,6 +634,12 @@ function AppShell({
       </main>
 
       <PermissionsModal open={permissionsOpen} onClose={closePermissions} />
+      <ReportIssueModal
+        open={reportIssueOpen}
+        initialError={reportIssueError}
+        onClose={() => setReportIssueOpen(false)}
+        onNotify={notify}
+      />
 
       {/* Mobile Bottom Navigation (Android / Small Viewports) */}
       <nav className="mobile-nav">
