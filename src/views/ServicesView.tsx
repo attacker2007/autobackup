@@ -186,6 +186,7 @@ export function ServicesView({
   const [nearbyDevices, setNearbyDevices] = useState<NearbyDevice[]>([]);
   const [scanningNearby, setScanningNearby] = useState(false);
   const [selectedNearby, setSelectedNearby] = useState<NearbyDevice | null>(null);
+  const [directIpInput, setDirectIpInput] = useState("");
 
   const stopCameraScanner = () => {
     if (scanTimerRef.current !== null) {
@@ -1680,8 +1681,10 @@ export function ServicesView({
                   >
                     <Radio size={14} />
                     <span>
-                      {t.services.pairSharingActive}: <strong>{nearbyShare.deviceName}</strong> (
-                      {nearbyShare.remoteCount})
+                      {t.services.pairSharingActive}: <strong>{nearbyShare.deviceName}</strong> ·{" "}
+                      <code>
+                        {nearbyShare.localIp}:{nearbyShare.port}
+                      </code>
                     </span>
                   </div>
                 )}
@@ -1832,6 +1835,37 @@ export function ServicesView({
                     })}
                   </div>
                 )}
+
+                <div className="field">
+                  <label>{t.services.pairDirectIpLabel}</label>
+                  <div className="input-row">
+                    <input
+                      className="input"
+                      placeholder={t.services.pairDirectIpPlaceholder}
+                      value={directIpInput}
+                      onChange={(e) => setDirectIpInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!directIpInput.includes(":")}
+                      onClick={() => {
+                        const [ipRaw, portRaw] = directIpInput.trim().split(":");
+                        const port = Number(portRaw);
+                        if (!ipRaw || !Number.isFinite(port) || port <= 0) return;
+                        setSelectedNearby({
+                          ip: ipRaw.trim(),
+                          port,
+                          deviceName: `${ipRaw.trim()}:${port}`,
+                          platform: "LAN",
+                          remoteCount: 0,
+                        });
+                      }}
+                    >
+                      {t.services.pairConnectIp}
+                    </button>
+                  </div>
+                </div>
 
                 {selectedNearby && (
                   <form onSubmit={handleImportNearby} className="stack">

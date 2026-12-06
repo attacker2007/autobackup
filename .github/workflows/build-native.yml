@@ -181,13 +181,7 @@ jobs:
               "android.permission.ACCESS_NETWORK_STATE",
               "android.permission.ACCESS_WIFI_STATE",
               "android.permission.CHANGE_WIFI_MULTICAST_STATE",
-              "android.permission.CAMERA",
               "android.permission.POST_NOTIFICATIONS",
-              "android.permission.REQUEST_INSTALL_PACKAGES",
-              "android.permission.FOREGROUND_SERVICE",
-              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
-              "android.permission.WAKE_LOCK",
-              "android.permission.RECEIVE_BOOT_COMPLETED",
               "android.permission.READ_EXTERNAL_STORAGE",
               "android.permission.WRITE_EXTERNAL_STORAGE",
               "android.permission.READ_MEDIA_IMAGES",
@@ -265,8 +259,7 @@ jobs:
                           Manifest.permission.POST_NOTIFICATIONS,
                           Manifest.permission.READ_MEDIA_IMAGES,
                           Manifest.permission.READ_MEDIA_VIDEO,
-                          Manifest.permission.READ_MEDIA_AUDIO,
-                          Manifest.permission.CAMERA
+                          Manifest.permission.READ_MEDIA_AUDIO
                       )) {
                           if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
                               needed.add(perm)
@@ -275,8 +268,7 @@ jobs:
                   } else {
                       for (perm in listOf(
                           Manifest.permission.READ_EXTERNAL_STORAGE,
-                          Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                          Manifest.permission.CAMERA
+                          Manifest.permission.WRITE_EXTERNAL_STORAGE
                       )) {
                           if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
                               needed.add(perm)
@@ -286,6 +278,9 @@ jobs:
                   if (needed.isNotEmpty()) {
                       ActivityCompat.requestPermissions(this, needed.toTypedArray(), 1001)
                   }
+              }
+
+              fun openAllFilesAccessSettings() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
                       try {
                           val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
@@ -302,7 +297,10 @@ jobs:
               inner class AndroidBridge(private val activity: MainActivity) {
                   @JavascriptInterface
                   fun requestStoragePermission() {
-                      activity.runOnUiThread { activity.requestNeededPermissions() }
+                      activity.runOnUiThread {
+                          activity.requestNeededPermissions()
+                          activity.openAllFilesAccessSettings()
+                      }
                   }
 
                   @JavascriptInterface
@@ -335,32 +333,10 @@ jobs:
                   }
 
                   @JavascriptInterface
-                  fun installApk(apkPath: String): Boolean {
-                      val file = File(apkPath)
-                      if (!file.exists()) return false
-                      activity.runOnUiThread {
-                          try {
-                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
-                                  val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-                                  permIntent.data = Uri.parse("package:\${activity.packageName}")
-                                  permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                  activity.startActivity(permIntent)
-                                  return@runOnUiThread
-                              }
-                              val uri = FileProvider.getUriForFile(
-                                  activity,
-                                  "\${activity.packageName}.fileprovider",
-                                  file
-                              )
-                              val intent = Intent(Intent.ACTION_VIEW).apply {
-                                  setDataAndType(uri, "application/vnd.android.package-archive")
-                                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                  addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                              }
-                              activity.startActivity(intent)
-                          } catch (_: Exception) {}
-                      }
-                      return true
+                  fun installApk(downloadUrl: String): Boolean {
+                      // Open the GitHub release APK URL in the system browser/downloader instead of
+                      // requesting REQUEST_INSTALL_PACKAGES (which triggers Google Play Protect warnings)
+                      return openExternalUrl(downloadUrl)
                   }
               }
           }

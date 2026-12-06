@@ -135,8 +135,8 @@ impl PluginHost {
             (
                 "device-sync-hub",
                 "Multi-Device Sync & Nearby Pairing",
-                "2.1.0",
-                "Real-time LAN device linking: sync services, settings, plugins & webhooks, transfer files directly between devices, and view live multi-device stats.",
+                "2.2.0",
+                "Real-time LAN device linking with Direct IP fallback: sync services, settings, plugins & webhooks, transfer files between devices, and view live multi-device stats.",
                 "Connectivity",
                 &["on_remote_added"],
             ),

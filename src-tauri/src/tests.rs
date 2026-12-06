@@ -288,7 +288,7 @@ mod tests {
         let catalog = host.catalog().await;
         assert_eq!(catalog.len(), 7);
         assert!(catalog.iter().any(|p| p.id == "transfer-safety-suite" && p.version == "2.0.0"));
-        assert!(catalog.iter().any(|p| p.id == "device-sync-hub" && p.version == "2.1.0"));
+        assert!(catalog.iter().any(|p| p.id == "device-sync-hub" && p.version == "2.2.0"));
         assert!(catalog.iter().any(|p| p.id == "cloud-explorer" && p.version == "1.1.0"));
         assert!(catalog.iter().any(|p| p.id == "storage-saver" && p.version == "2.1.0"));
         assert!(catalog.iter().any(|p| p.id == "smart-optimizer" && p.version == "2.1.0"));
@@ -298,7 +298,7 @@ mod tests {
 
         let installed = host.install_catalog_plugin("device-sync-hub").await.unwrap();
         assert!(installed.enabled);
-        assert_eq!(installed.version, "2.1.0");
+        assert_eq!(installed.version, "2.2.0");
         assert!(host.is_enabled("qr-device-pairing").await);
         assert!(host.is_enabled("cloud-config-sync").await);
         assert_eq!(host.list().await.len(), 1);
@@ -370,7 +370,7 @@ mod tests {
         let host = PluginHost::new(&dir);
         let list = host.reload().await.unwrap();
         assert!(!legacy_dir.exists(), "Legacy plugin folder should be cleaned up");
-        assert!(list.iter().any(|p| p.id == "device-sync-hub" && p.enabled && p.version == "2.1.0"));
+        assert!(list.iter().any(|p| p.id == "device-sync-hub" && p.enabled && p.version == "2.2.0"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

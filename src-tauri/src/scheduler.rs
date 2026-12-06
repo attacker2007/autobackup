@@ -748,6 +748,7 @@ impl JobScheduler {
             .daemon
             .start_job(
                 &transfer_job,
+                &run_id,
                 &filter_preset,
                 override_bw,
                 override_dst_filename.as_deref(),
@@ -785,7 +786,7 @@ impl JobScheduler {
             )
             .await;
 
-        self.watch_job_completion(job, run_id, rcd_job_id, attempt)
+        self.watch_job_completion(job, run_id, rcd_job_id, attempt, filter_preset)
             .await;
     }
 
@@ -1012,6 +1013,7 @@ impl JobScheduler {
         run_id: String,
         rcd_job_id: u64,
         attempt: u32,
+        filter_preset: String,
     ) {
         let job_id = job.id.clone();
         let job_name = job.name.clone();
@@ -1037,7 +1039,7 @@ impl JobScheduler {
                 }
             }
 
-            if let Some(gs) = self.daemon.group_stats(&job_id).await {
+            if let Some(gs) = self.daemon.group_stats(&run_id).await {
                 let progressed = gs.bytes > last_bytes || gs.transfers > last_files;
                 last_bytes = gs.bytes;
                 last_files = gs.transfers;
@@ -1053,7 +1055,8 @@ impl JobScheduler {
                 if gs.fatal_error {
                     group_fatal_error = true;
                 }
-                if progressed || gs.speed > 0.0 {
+                // Treat decaying sub-10 B/s speed with zero byte/file progress as stalled/idle
+                if progressed || gs.speed >= 10.0 {
                     idle_at_100_ticks = 0;
                 } else if last_bytes > 0 {
                     idle_at_100_ticks += 1;
@@ -1072,15 +1075,19 @@ impl JobScheduler {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     // Guard against Android/mobile 100% stall where rclone already finished the job
-                    // and removed it from runningIds but status polling lagged behind
-                    if !finished && idle_at_100_ticks >= 20 {
+                    // or hung on a dead socket at 100%
+                    if !finished && idle_at_100_ticks >= 10 {
                         if self.daemon.is_rcd_job_still_running(rcd_job_id).await == Some(false) {
+                            finished = true;
+                        } else if idle_at_100_ticks >= 75 {
+                            // Hard 90s stall guard: stop hung rcd job cleanly so retry can finish remaining files
+                            let _ = self.daemon.stop_job(rcd_job_id).await;
                             finished = true;
                         }
                     }
                     if finished {
                         // Do one final group_stats check to catch any last-second file errors
-                        if let Some(gs) = self.daemon.group_stats(&job_id).await {
+                        if let Some(gs) = self.daemon.group_stats(&run_id).await {
                             last_bytes = last_bytes.max(gs.bytes);
                             last_files = last_files.max(gs.transfers);
                             group_errors = group_errors.max(gs.errors);
@@ -1223,19 +1230,26 @@ impl JobScheduler {
                                 .await;
                             }
 
-                            // Optional Plugin: Auto Post-Sync Checksum Audit (respects auto_post_verify setting)
+                            // Optional Plugin: Auto Post-Sync Checksum Audit (skip for zip_before_upload since
+                            // destination holds a single .zip archive rather than raw unpacked files)
                             let auto_verify = self
                                 .plugins
                                 .get_setting("transfer-safety-suite", "auto_post_verify")
                                 .await
                                 .map(|v| v != "false")
                                 .unwrap_or(true);
-                            if auto_verify && self.plugins.is_enabled("post-sync-verify").await {
+                            if !job.zip_before_upload
+                                && auto_verify
+                                && self.plugins.is_enabled("post-sync-verify").await
+                            {
                                 let sched = Arc::clone(&self);
                                 let verify_job = job.clone();
+                                let verify_preset = filter_preset.clone();
                                 tokio::spawn(async move {
-                                    if let Ok(res) =
-                                        sched.daemon.verify_job_integrity(&verify_job).await
+                                    if let Ok(res) = sched
+                                        .daemon
+                                        .verify_job_integrity(&verify_job, &verify_preset)
+                                        .await
                                     {
                                         if !res.ok {
                                             let msg = format!(

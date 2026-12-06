@@ -108,6 +108,8 @@ fn classify_error(now: String, err: &str) -> SessionHealth {
         || lower.contains("403")
         || lower.contains("invalid_grant")
         || lower.contains("expired")
+        || lower.contains("couldn't fetch")
+        || (lower.contains("500") && (lower.contains("box") || lower.contains("oauth")))
     {
         "auth_required"
     } else if lower.contains("no such host")

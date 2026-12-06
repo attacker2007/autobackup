@@ -93,6 +93,30 @@ export function diagnoseError(err: unknown): ErrorGuidance {
     };
   }
 
+  if (lower.includes("box") && (lower.includes("500") || lower.includes("invalid_grant") || lower.includes("token") || lower.includes("couldn't fetch"))) {
+    return {
+      title: "Box session token expired or invalidated (HTTP 500)",
+      steps: [
+        "Box uses single-use rotating refresh tokens: if you paired the same Box login to both Desktop and Android, whichever device refreshes first invalidates the other device's token.",
+        "To use Box on both devices, remove Box on Android and connect it with a fresh OAuth sign-in (or separate rclone authorize token) dedicated to that device.",
+        "If only using Box on one device, click 'Verify Session' or reconnect Box in Services.",
+      ],
+      raw,
+    };
+  }
+
+  if (lower.includes("udp 53318") || lower.includes("nearby device") || lower.includes("address already in use")) {
+    return {
+      title: "Nearby LAN discovery could not connect",
+      steps: [
+        "Make sure both devices are on the exact same Wi-Fi network (not Guest Wi-Fi or cellular data).",
+        "Some routers block UDP broadcast packets — use the Direct IP:Port box in Nearby Devices and enter the IP:Port shown on the broadcasting device.",
+        "On Windows, allow AutoBackup through Windows Defender Firewall for Private networks.",
+      ],
+      raw,
+    };
+  }
+
   if (lower.includes("oauth") || lower.includes("token") || lower.includes("401") || lower.includes("invalid_grant") || lower.includes("unauthorized") || lower.includes("mobile intent")) {
     return {
       title: "Cloud authentication needs attention",

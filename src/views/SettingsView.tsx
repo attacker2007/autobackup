@@ -155,6 +155,48 @@ export function SettingsView({
         },
       ];
     }
+    if (pluginId === "device-sync-hub") {
+      return [
+        {
+          key: "discovery_mode",
+          label: t.settings.psDiscoveryMode,
+          defaultValue: "lan_and_qr",
+          options: [
+            { value: "lan_and_qr", label: t.settings.psDiscLanQr },
+            { value: "qr_only", label: t.settings.psDiscQrOnly },
+            { value: "manual_ip", label: t.settings.psDiscManual },
+          ],
+        },
+        {
+          key: "allow_file_receive",
+          label: t.settings.psAllowFileRecv,
+          defaultValue: "true",
+          options: [
+            { value: "true", label: t.settings.psAllowFileYes },
+            { value: "false", label: t.settings.psAllowFileNo },
+          ],
+        },
+        {
+          key: "share_live_stats",
+          label: t.settings.psShareStats,
+          defaultValue: "true",
+          options: [
+            { value: "true", label: t.settings.psShareStatsYes },
+            { value: "false", label: t.settings.psShareStatsNo },
+          ],
+        },
+        {
+          key: "discovery_timeout",
+          label: t.settings.psDiscTimeout,
+          defaultValue: "3000",
+          options: [
+            { value: "3000", label: "3s" },
+            { value: "5000", label: "5s" },
+            { value: "8000", label: "8s" },
+          ],
+        },
+      ];
+    }
     if (pluginId === "alerts-watchdog") {
       return [
         {

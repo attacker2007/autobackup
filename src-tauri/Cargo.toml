@@ -1,6 +1,6 @@
 [package]
 name = "autobackup"
-version = "3.0.9"
+version = "3.0.10"
 description = "High-speed, low-resource native multi-service sync, move, and transfer engine"
 authors = ["Abdulrahman Akram"]
 license = "MIT"

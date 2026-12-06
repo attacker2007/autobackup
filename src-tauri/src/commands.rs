@@ -327,7 +327,16 @@ pub async fn verify_job_integrity(
         .db
         .get_job(&id)?
         .ok_or_else(|| format!("Job not found: {id}"))?;
-    state.daemon.verify_job_integrity(&job).await
+    let filter_preset = if state.plugins.is_enabled("smart-filters").await {
+        state
+            .plugins
+            .get_setting("smart-optimizer", "filter_preset")
+            .await
+            .unwrap_or_else(|| "dev_full".into())
+    } else {
+        "off".into()
+    };
+    state.daemon.verify_job_integrity(&job, &filter_preset).await
 }
 
 // ── Cloud Services & Long-Lasting Sessions ────────────────────────────────────
@@ -497,12 +506,22 @@ pub async fn create_crypt_vault(
     Ok(())
 }
 
+async fn require_device_sync_plugin(state: &State<'_, AppState>) -> Result<(), String> {
+    if !state.plugins.is_enabled("device-sync-hub").await {
+        return Err(
+            "Multi-Device Sync & Nearby Pairing plugin is not enabled. Install and enable it in Settings → Plugins.".into(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn export_pairing(
     state: State<'_, AppState>,
     pin: String,
     remotes: Option<Vec<String>>,
 ) -> Result<PairingExport, String> {
+    require_device_sync_plugin(&state).await?;
     export_pairing_bundle(state.daemon.config_path(), &pin, remotes)
 }
 
@@ -512,6 +531,7 @@ pub async fn import_pairing(
     payload: String,
     pin: String,
 ) -> Result<usize, String> {
+    require_device_sync_plugin(&state).await?;
     let count = import_pairing_bundle(state.daemon.config_path(), &payload, &pin)?;
     state.sessions.refresh_all_sessions().await;
     Ok(count)
@@ -523,6 +543,26 @@ pub async fn start_nearby_share(
     pin: String,
     remotes: Option<Vec<String>>,
 ) -> Result<NearbyShareInfo, String> {
+    require_device_sync_plugin(&state).await?;
+    let discovery_mode = state
+        .plugins
+        .get_setting("device-sync-hub", "discovery_mode")
+        .await
+        .unwrap_or_else(|| "lan_and_qr".into());
+    let broadcast_udp = discovery_mode == "lan_and_qr";
+    let allow_file_receive = state
+        .plugins
+        .get_setting("device-sync-hub", "allow_file_receive")
+        .await
+        .map(|v| v != "false")
+        .unwrap_or(true);
+    let share_live_stats = state
+        .plugins
+        .get_setting("device-sync-hub", "share_live_stats")
+        .await
+        .map(|v| v != "false")
+        .unwrap_or(true);
+
     let bundle = export_pairing_bundle(state.daemon.config_path(), &pin, remotes)?;
     let rclone_conf = std::fs::read_to_string(state.daemon.config_path()).unwrap_or_default();
     let settings = state.db.get_settings().unwrap_or_default();
@@ -540,6 +580,9 @@ pub async fn start_nearby_share(
             bundle.payload,
             encrypted_full,
             bundle.remote_count,
+            broadcast_udp,
+            allow_file_receive,
+            share_live_stats,
             Arc::clone(&state.db),
             Arc::clone(&state.daemon),
             Arc::clone(&state.scheduler),
@@ -558,9 +601,16 @@ pub async fn discover_nearby_devices(
     state: State<'_, AppState>,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<NearbyDevice>, String> {
+    require_device_sync_plugin(&state).await?;
+    let default_ms: u64 = state
+        .plugins
+        .get_setting("device-sync-hub", "discovery_timeout")
+        .await
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000);
     state
         .nearby
-        .discover_devices(timeout_ms.unwrap_or(3000))
+        .discover_devices(timeout_ms.unwrap_or(default_ms))
         .await
 }
 
@@ -571,6 +621,7 @@ pub async fn import_from_nearby_device(
     port: u16,
     pin: String,
 ) -> Result<usize, String> {
+    require_device_sync_plugin(&state).await?;
     let payload = state.nearby.fetch_bundle(&ip, port).await?;
     let count = import_pairing_bundle(state.daemon.config_path(), &payload, &pin)?;
     state.sessions.refresh_all_sessions().await;
@@ -584,6 +635,7 @@ pub async fn sync_full_from_nearby_device(
     port: u16,
     pin: String,
 ) -> Result<FullSyncResult, String> {
+    require_device_sync_plugin(&state).await?;
     let full = state.nearby.fetch_full_bundle(&ip, port, &pin).await?;
 
     // 1. Merge rclone.conf services via temporary file so existing services are preserved
@@ -628,6 +680,7 @@ pub async fn send_file_to_nearby_device(
     port: u16,
     local_path: String,
 ) -> Result<String, String> {
+    require_device_sync_plugin(&state).await?;
     let norm = normalize_local_path(&local_path);
     let p = PathBuf::from(&norm);
     let fname = p
@@ -666,6 +719,9 @@ pub async fn get_nearby_peer_stats(
     state: State<'_, AppState>,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<PeerDeviceStats>, String> {
+    if !state.plugins.is_enabled("device-sync-hub").await {
+        return Ok(Vec::new());
+    }
     let devices = state
         .nearby
         .discover_devices(timeout_ms.unwrap_or(2000))

@@ -337,21 +337,20 @@ impl UpdateManager {
 
         #[cfg(target_os = "android")]
         {
-            // On Android, keep the app alive and hand off the downloaded APK path to MainActivity's
-            // FileProvider + ACTION_VIEW package installer bridge (handles REQUEST_INSTALL_PACKAGES).
-            let apk_path = dest_path.to_string_lossy().to_string();
+            // On Android, hand off the GitHub APK URL to the system browser/download manager
+            // so AutoBackup doesn't require REQUEST_INSTALL_PACKAGES (avoiding Play Protect warnings).
             self.set_progress(
                 Some(&app),
                 UpdateProgress {
                     stage: "ready_to_install".into(),
                     current_version: info.current_version.clone(),
                     latest_version: Some(info.latest_version.clone()),
-                    downloaded_bytes,
-                    total_bytes: total_bytes.max(downloaded_bytes),
+                    downloaded_bytes: total_bytes,
+                    total_bytes,
                     percent: 100.0,
-                    message: Some("Update downloaded — launching Android installer...".into()),
+                    message: Some("Opening Android APK download in system browser...".into()),
                     release_url: Some(info.release_url.clone()),
-                    download_url: Some(apk_path),
+                    download_url: Some(download_url.clone()),
                     release_notes: Some(info.release_notes.clone()),
                 },
             )

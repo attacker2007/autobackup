@@ -280,6 +280,7 @@ export interface NearbyDevice {
 export interface NearbyShareInfo {
   deviceName: string;
   platform: string;
+  localIp: string;
   port: number;
   remoteCount: number;
 }

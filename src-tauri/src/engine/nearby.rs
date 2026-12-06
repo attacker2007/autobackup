@@ -66,6 +66,9 @@ impl NearbyManager {
         encrypted_pair_payload: String,
         encrypted_full_payload: String,
         remote_count: usize,
+        broadcast_udp: bool,
+        allow_file_receive: bool,
+        share_live_stats: bool,
         db: Arc<Database>,
         daemon: Arc<RcloneDaemon>,
         scheduler: Arc<JobScheduler>,
@@ -115,8 +118,19 @@ impl NearbyManager {
                             let plat_c = Arc::clone(&plat_arc);
                             tokio::spawn(async move {
                                 handle_peer_http(
-                                    stream, port, pair, full, db_c, daemon_c, sched_c, dev_c, plat_c
-                                ).await;
+                                    stream,
+                                    port,
+                                    pair,
+                                    full,
+                                    allow_file_receive,
+                                    share_live_stats,
+                                    db_c,
+                                    daemon_c,
+                                    sched_c,
+                                    dev_c,
+                                    plat_c,
+                                )
+                                .await;
                             });
                         }
                     }
@@ -124,28 +138,31 @@ impl NearbyManager {
             }
         });
 
-        // 2. UDP LAN broadcaster (every 1.5s)
+        // 2. UDP LAN broadcaster (when discovery_mode allows LAN broadcast)
         let mut udp_stop = stop_rx;
-        tokio::spawn(async move {
-            let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
-                return;
-            };
-            let _ = sock.set_broadcast(true);
-            let target = format!("255.255.255.255:{DISCOVERY_PORT}");
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30 * 60);
-            loop {
-                let _ = sock.send_to(&beacon_bytes, &target).await;
-                tokio::select! {
-                    _ = udp_stop.changed() => break,
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+        if broadcast_udp {
+            tokio::spawn(async move {
+                let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+                    return;
+                };
+                let _ = sock.set_broadcast(true);
+                let target = format!("255.255.255.255:{DISCOVERY_PORT}");
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30 * 60);
+                loop {
+                    let _ = sock.send_to(&beacon_bytes, &target).await;
+                    tokio::select! {
+                        _ = udp_stop.changed() => break,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                    }
                 }
-            }
-        });
+            });
+        }
 
         let info = NearbyShareInfo {
             device_name,
             platform,
+            local_ip: detect_local_ip(),
             port,
             remote_count,
         };
@@ -320,6 +337,8 @@ async fn handle_peer_http(
     port: u16,
     pair: Arc<String>,
     full: Arc<String>,
+    allow_file_receive: bool,
+    share_live_stats: bool,
     db: Arc<Database>,
     daemon: Arc<RcloneDaemon>,
     scheduler: Arc<JobScheduler>,
@@ -366,6 +385,13 @@ async fn handle_peer_http(
         );
         let _ = stream.write_all(resp.as_bytes()).await;
     } else if method == "GET" && path == "/stats" {
+        if !share_live_stats {
+            let _ = stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
         let active_ids = scheduler.active_job_ids().await;
         let live = daemon.live_stats(active_ids.clone()).await;
         let analytics = db.get_analytics(30).ok();
@@ -391,6 +417,17 @@ async fn handle_peer_http(
         );
         let _ = stream.write_all(resp.as_bytes()).await;
     } else if method == "POST" && path == "/receive-file" {
+        if !allow_file_receive {
+            let msg = "File receiving is disabled in this device's Multi-Device Sync plugin options";
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                msg.len(),
+                msg
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
         let mut content_len: usize = 0;
         let mut filename = "received_file.bin".to_string();
         for line in header_text.lines().skip(1) {
@@ -566,6 +603,17 @@ pub async fn import_plugins_from_bundle(
     }
     let _ = plugins_host.reload().await;
     count
+}
+
+fn detect_local_ip() -> String {
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("1.1.1.1:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                return addr.ip().to_string();
+            }
+        }
+    }
+    "127.0.0.1".into()
 }
 
 fn detect_device_name() -> String {

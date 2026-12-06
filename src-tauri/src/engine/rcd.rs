@@ -109,6 +109,8 @@ impl RcloneDaemon {
 
         let mut cmd = Command::new(&self.binary_path);
         apply_rclone_env(&mut cmd, &self.config_path);
+        let mt_streams = if cfg!(target_os = "android") { "2" } else { "4" };
+        let io_timeout = if cfg!(target_os = "android") { "60s" } else { "2m" };
         cmd.arg("rcd")
             .arg("--rc-addr")
             .arg(format!("127.0.0.1:{port}"))
@@ -124,17 +126,17 @@ impl RcloneDaemon {
             .arg("16M")
             .arg("--fast-list")
             .arg("--multi-thread-streams")
-            .arg("4")
+            .arg(mt_streams)
             .arg("--retries")
             .arg("10")
             .arg("--low-level-retries")
-            .arg("20")
+            .arg("12")
             .arg("--retries-sleep")
             .arg("5s")
             .arg("--timeout")
-            .arg("2m")
+            .arg(io_timeout)
             .arg("--contimeout")
-            .arg("30s")
+            .arg("20s")
             .arg("--rc-job-expire-duration")
             .arg("10m")
             .arg("--stats")
@@ -689,14 +691,25 @@ impl RcloneDaemon {
     pub async fn start_job(
         &self,
         job: &TransferJob,
+        run_id: &str,
         filter_preset: &str,
         override_bw_limit: Option<&str>,
         override_dst_filename: Option<&str>,
     ) -> Result<u64, String> {
         self.ensure_running().await?;
+        let eff_transfers = if cfg!(target_os = "android") {
+            job.transfers.clamp(1, 4)
+        } else {
+            job.transfers
+        };
+        let eff_checkers = if cfg!(target_os = "android") {
+            job.checkers.clamp(1, 8)
+        } else {
+            job.checkers
+        };
         let mut config_override = json!({
-            "Transfers": job.transfers,
-            "Checkers": job.checkers,
+            "Transfers": eff_transfers,
+            "Checkers": eff_checkers,
         });
         let effective_bw = override_bw_limit
             .map(str::trim)
@@ -757,7 +770,7 @@ impl RcloneDaemon {
                 "dstFs": job.dest_fs(),
                 "dstRemote": dst_name,
                 "_async": true,
-                "_group": format!("job/{}", job.id),
+                "_group": format!("run/{run_id}"),
                 "_config": config_override
             });
             let res = self.rpc(endpoint, payload).await?;
@@ -771,7 +784,7 @@ impl RcloneDaemon {
             "srcFs": if is_local_source { normalized_src } else { job.source_fs() },
             "dstFs": job.dest_fs(),
             "_async": true,
-            "_group": format!("job/{}", job.id),
+            "_group": format!("run/{run_id}"),
             "_config": config_override
         });
 
@@ -909,8 +922,22 @@ impl RcloneDaemon {
         })
     }
 
-    /// Verifies remote integrity against source using `rclone check --one-way`.
-    pub async fn verify_job_integrity(&self, job: &TransferJob) -> Result<IntegrityResult, String> {
+    /// Verifies remote integrity against source using `rclone check --one-way`,
+    /// respecting the active Smart Filters exclusion preset so excluded caches aren't flagged.
+    pub async fn verify_job_integrity(
+        &self,
+        job: &TransferJob,
+        filter_preset: &str,
+    ) -> Result<IntegrityResult, String> {
+        if job.zip_before_upload {
+            return Ok(IntegrityResult {
+                ok: true,
+                differences: 0,
+                checked_files: 1,
+                summary: "ZIP archive upload is verified automatically by single-file checksum."
+                    .into(),
+            });
+        }
         let mut cmd = Command::new(&self.binary_path);
         apply_rclone_env(&mut cmd, &self.config_path);
         cmd.arg("check")
@@ -920,8 +947,11 @@ impl RcloneDaemon {
             .arg(&self.config_path)
             .arg("--one-way")
             .arg("--fast-list")
-            .arg("--use-mmap")
-            .stdin(Stdio::null())
+            .arg("--use-mmap");
+        for pat in rclone_exclude_rules(filter_preset) {
+            cmd.arg("--exclude").arg(pat);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -1273,9 +1303,9 @@ impl RcloneDaemon {
         }
     }
 
-    pub async fn group_stats(&self, job_id: &str) -> Option<GroupStats> {
+    pub async fn group_stats(&self, run_id: &str) -> Option<GroupStats> {
         let res = self
-            .rpc("core/stats", json!({ "group": format!("job/{job_id}") }))
+            .rpc("core/stats", json!({ "group": format!("run/{run_id}") }))
             .await
             .ok()?;
         let bytes = res.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);

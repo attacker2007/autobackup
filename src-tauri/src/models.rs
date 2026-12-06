@@ -442,6 +442,7 @@ pub struct NearbyDevice {
 pub struct NearbyShareInfo {
     pub device_name: String,
     pub platform: String,
+    pub local_ip: String,
     pub port: u16,
     pub remote_count: usize,
 }
