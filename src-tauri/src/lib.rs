@@ -320,6 +320,7 @@ pub fn run() {
             commands::toggle_plugin,
             commands::get_plugins_dir,
             commands::create_webhook_plugin,
+            commands::test_webhook_plugin,
             commands::delete_plugin,
             commands::list_plugin_catalog,
             commands::install_catalog_plugin,

@@ -219,6 +219,7 @@ export interface UpdateProgress {
     | "available"
     | "downloading"
     | "waiting_for_jobs"
+    | "ready_to_install"
     | "installing"
     | "restarting"
     | "up_to_date"
@@ -236,6 +237,7 @@ export interface UpdateProgress {
 
 export interface DaemonStatus {
   online: boolean;
+  appVersion: string;
   rcloneVersion: string | null;
   configPath: string;
   uptimeSeconds: number;

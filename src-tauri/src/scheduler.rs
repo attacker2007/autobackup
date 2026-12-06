@@ -276,6 +276,7 @@ impl JobScheduler {
         };
 
         let mut transfer_job = job.clone();
+        let mut override_dst_filename: Option<String> = None;
 
         if job.zip_before_upload && is_local_src && Path::new(&norm_src).is_dir() {
             let safe_name: String = job
@@ -295,13 +296,56 @@ impl JobScheduler {
             } else {
                 format!("{safe_name}.zip")
             };
-            let zip_dest = self
+            // Use a unique per-run local filename so retries never collide with an in-flight upload
+            let local_zip_name = format!(
+                "{}_{}.zip",
+                zip_name.trim_end_matches(".zip"),
+                &run_id[..8.min(run_id.len())]
+            );
+
+            // Pick the local temp directory with the most free space (avoids C: drive os error 112
+            // when backing up large folders from D:/F: drives)
+            let src_dir = std::path::PathBuf::from(&norm_src);
+            let mut candidates: Vec<std::path::PathBuf> = vec![self
                 .daemon
                 .config_path()
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
-                .join("tmp")
-                .join(&zip_name);
+                .join("tmp")];
+            if let Some(src_parent) = src_dir.parent() {
+                candidates.push(src_parent.join(".autobackup_tmp"));
+            }
+            candidates.push(std::env::temp_dir().join("autobackup_tmp"));
+
+            let mut best_dir = candidates[0].clone();
+            let mut best_free: u64 = 0;
+            for cand in &candidates {
+                let probe_path = cand.to_string_lossy().to_string();
+                if let Some(free) = self.daemon.about_dest_free("local", &probe_path).await {
+                    if free > best_free {
+                        best_free = free;
+                        best_dir = cand.clone();
+                    }
+                }
+            }
+
+            // Pre-check local disk space against rough uncompressed size
+            let (_, est_src_bytes) =
+                crate::engine::rcd::estimate_local_dir_bytes(&src_dir, use_smart_filters);
+            if best_free > 0 && est_src_bytes > 0 && best_free < (est_src_bytes / 4).max(16 * 1024 * 1024) {
+                let err = format!(
+                    "Not enough local disk space at '{}' to create temporary ZIP archive: source is {}, only {} free locally. Free local space or disable 'Zip folder before uploading'.",
+                    best_dir.display(),
+                    format_human_bytes(est_src_bytes),
+                    format_human_bytes(best_free)
+                );
+                self.abort_active_run(&job, &run_id, next_run.as_deref(), "insufficient_space", &err)
+                    .await;
+                return;
+            }
+
+            let zip_dest = best_dir.join(&local_zip_name);
+            override_dst_filename = Some(zip_name.clone());
 
             {
                 let mut map = self.active.lock().await;
@@ -327,7 +371,6 @@ impl JobScheduler {
             })
             .await;
 
-            let src_dir = std::path::PathBuf::from(&norm_src);
             let zip_dest_clone = zip_dest.clone();
             let handle_opt = self.app_handle.read().await.clone();
             let prog_task_id = task_id.clone();
@@ -370,7 +413,19 @@ impl JobScheduler {
                 Ok(v) => v,
                 Err(err) => {
                     self.clear_task_progress(&task_id).await;
-                    self.abort_active_run(&job, &run_id, next_run.as_deref(), "failed", &err)
+                    let enriched = if err.to_lowercase().contains("os error 112")
+                        || err.to_lowercase().contains("not enough space")
+                    {
+                        format!(
+                            "Not enough local disk space at '{}' while creating temporary ZIP archive (source size {}, {} free locally): {err}",
+                            best_dir.display(),
+                            format_human_bytes(est_src_bytes),
+                            format_human_bytes(best_free)
+                        )
+                    } else {
+                        err
+                    };
+                    self.abort_active_run(&job, &run_id, next_run.as_deref(), "failed", &enriched)
                         .await;
                     return;
                 }
@@ -475,63 +530,118 @@ impl JobScheduler {
             })
             .await;
 
-            if let Ok(est) = self.daemon.estimate_transfer(&job, use_smart_filters).await {
-                if !self.is_running(&job.id).await {
+            // Verify local source folder is actually readable before dry-run (catches Android missing All Files Access)
+            if is_local_src && Path::new(&norm_src).is_dir() {
+                if let Err(e) = std::fs::read_dir(&norm_src) {
+                    let err = format!(
+                        "Cannot read local folder '{}': {e}. On Android, grant 'All Files Access' in Android Settings → Apps → AutoBackup → Permissions.",
+                        norm_src
+                    );
                     self.clear_task_progress(&task_id).await;
-                    return;
-                }
-                if est.files_to_transfer == 0 && est.bytes_to_transfer == 0 && est.deletes == 0 {
-                    self.clear_task_progress(&task_id).await;
-                    self.finish_active_as_up_to_date(&job, &run_id, next_run.as_deref())
+                    self.abort_active_run(&job, &run_id, next_run.as_deref(), "failed", &err)
                         .await;
                     return;
                 }
+            }
 
-                let free_bytes = self
-                    .daemon
-                    .about_dest_free(&job.dest_remote, &job.dest_path)
+            match self.daemon.estimate_transfer(&job, use_smart_filters).await {
+                Ok(est) => {
+                    if !self.is_running(&job.id).await {
+                        self.clear_task_progress(&task_id).await;
+                        return;
+                    }
+                    if est.files_to_transfer == 0 && est.bytes_to_transfer == 0 && est.deletes == 0 {
+                        // Guard against false "Already Synced" on Android Scoped Storage when rclone sees 0 files
+                        if is_local_src && est.listed == 0 && est.checks == 0 && Path::new(&norm_src).is_dir() {
+                            let (local_files, _) = crate::engine::rcd::estimate_local_dir_bytes(
+                                Path::new(&norm_src),
+                                use_smart_filters,
+                            );
+                            if local_files == 0 && cfg!(target_os = "android") {
+                                let err = format!(
+                                    "No readable files found in '{}' (Android storage permission may be missing). Grant 'All Files Access' in Android Settings → Apps → AutoBackup → Permissions and try again.",
+                                    norm_src
+                                );
+                                self.clear_task_progress(&task_id).await;
+                                self.abort_active_run(
+                                    &job,
+                                    &run_id,
+                                    next_run.as_deref(),
+                                    "failed",
+                                    &err,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                        self.clear_task_progress(&task_id).await;
+                        self.finish_active_as_up_to_date(&job, &run_id, next_run.as_deref())
+                            .await;
+                        return;
+                    }
+
+                    let free_bytes = self
+                        .daemon
+                        .about_dest_free(&job.dest_remote, &job.dest_path)
+                        .await;
+                    if let Some(free) = free_bytes {
+                        if est.bytes_to_transfer > free {
+                            let err = format!(
+                                "Not enough cloud storage on {}: need {} ({} file(s)), only {} available",
+                                job.dest_fs(),
+                                format_human_bytes(est.bytes_to_transfer),
+                                est.files_to_transfer,
+                                format_human_bytes(free)
+                            );
+                            self.clear_task_progress(&task_id).await;
+                            self.abort_active_run(
+                                &job,
+                                &run_id,
+                                next_run.as_deref(),
+                                "insufficient_space",
+                                &err,
+                            )
+                            .await;
+                            self.emit_preflight(serde_json::json!({
+                                "jobId": job.id,
+                                "jobName": job.name,
+                                "status": "insufficient_space",
+                                "filesToTransfer": est.files_to_transfer,
+                                "bytesToTransfer": est.bytes_to_transfer,
+                                "deletes": est.deletes,
+                                "freeBytes": free
+                            }))
+                            .await;
+                            return;
+                        }
+                    }
+
+                    self.emit_preflight(serde_json::json!({
+                        "jobId": job.id,
+                        "jobName": job.name,
+                        "status": "starting",
+                        "filesToTransfer": est.files_to_transfer,
+                        "bytesToTransfer": est.bytes_to_transfer,
+                        "deletes": est.deletes,
+                        "freeBytes": free_bytes
+                    }))
                     .await;
-                if let Some(free) = free_bytes {
-                    if est.bytes_to_transfer > free {
-                        let err = format!(
-                            "Not enough storage on {}: need {}, only {} available",
-                            job.dest_fs(),
-                            format_human_bytes(est.bytes_to_transfer),
-                            format_human_bytes(free)
-                        );
+                }
+                Err(est_err) => {
+                    let lower = est_err.to_lowercase();
+                    if lower.contains("permission denied") || lower.contains("access is denied") {
                         self.clear_task_progress(&task_id).await;
                         self.abort_active_run(
                             &job,
                             &run_id,
                             next_run.as_deref(),
-                            "insufficient_space",
-                            &err,
+                            "failed",
+                            &est_err,
                         )
-                        .await;
-                        self.emit_preflight(serde_json::json!({
-                            "jobId": job.id,
-                            "jobName": job.name,
-                            "status": "insufficient_space",
-                            "filesToTransfer": est.files_to_transfer,
-                            "bytesToTransfer": est.bytes_to_transfer,
-                            "deletes": est.deletes,
-                            "freeBytes": free
-                        }))
                         .await;
                         return;
                     }
                 }
-
-                self.emit_preflight(serde_json::json!({
-                    "jobId": job.id,
-                    "jobName": job.name,
-                    "status": "starting",
-                    "filesToTransfer": est.files_to_transfer,
-                    "bytesToTransfer": est.bytes_to_transfer,
-                    "deletes": est.deletes,
-                    "freeBytes": free_bytes
-                }))
-                .await;
             }
             self.clear_task_progress(&task_id).await;
         }
@@ -542,7 +652,12 @@ impl JobScheduler {
 
         let rcd_job_id = match self
             .daemon
-            .start_job(&transfer_job, use_smart_filters, override_bw)
+            .start_job(
+                &transfer_job,
+                use_smart_filters,
+                override_bw,
+                override_dst_filename.as_deref(),
+            )
             .await
         {
             Ok(id) => id,
@@ -621,6 +736,24 @@ impl JobScheduler {
             true,
         );
         self.emit_jobs_updated().await;
+        self.plugins
+            .dispatch_hook(
+                "on_job_error",
+                serde_json::json!({
+                    "jobId": job.id,
+                    "jobName": job.name,
+                    "runId": run_id,
+                    "status": status,
+                    "mode": job.mode.as_str(),
+                    "destLabel": job.dest_fs(),
+                    "bwLimit": job.bw_limit,
+                    "bytesTransferred": 0,
+                    "filesTransferred": 0,
+                    "avgSpeedBps": 0.0,
+                    "error": err
+                }),
+            )
+            .await;
         self.send_os_notification(&format!("Backup failed: {}", job.name), err)
             .await;
     }
@@ -664,6 +797,24 @@ impl JobScheduler {
             "freeBytes": serde_json::Value::Null
         }))
         .await;
+        self.plugins
+            .dispatch_hook(
+                "on_job_complete",
+                serde_json::json!({
+                    "jobId": job.id,
+                    "jobName": job.name,
+                    "runId": run_id,
+                    "status": "up_to_date",
+                    "mode": job.mode.as_str(),
+                    "destLabel": job.dest_fs(),
+                    "bwLimit": job.bw_limit,
+                    "bytesTransferred": 0,
+                    "filesTransferred": 0,
+                    "avgSpeedBps": 0.0,
+                    "error": serde_json::Value::Null
+                }),
+            )
+            .await;
         self.send_os_notification(
             &format!("Already synced: {}", job.name),
             "Everything is already up to date — nothing to transfer.",
@@ -934,8 +1085,12 @@ impl JobScheduler {
                                     "jobName": job_name,
                                     "runId": run_id,
                                     "status": final_status,
+                                    "mode": job.mode.as_str(),
+                                    "destLabel": job.dest_fs(),
+                                    "bwLimit": job.bw_limit,
                                     "bytesTransferred": last_bytes,
                                     "filesTransferred": last_files,
+                                    "avgSpeedBps": avg_speed,
                                     "consecutiveFailures": consecutive_failures,
                                     "error": err_msg
                                 }),

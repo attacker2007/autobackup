@@ -20,7 +20,8 @@ impl PluginHost {
         let plugins_dir = config_dir.join("plugins");
         let _ = std::fs::create_dir_all(&plugins_dir);
         let http = Client::builder()
-            .timeout(Duration::from_secs(10))
+            .user_agent("AutoBackup-Webhook/3.0")
+            .timeout(Duration::from_secs(12))
             .build()
             .expect("Failed to build plugin HTTP client");
         Arc::new(Self {
@@ -318,7 +319,11 @@ impl PluginHost {
             description: format!("Webhook alerts -> {clean_url}"),
             author: Some("AutoBackup".to_string()),
             hooks: if hooks.is_empty() {
-                vec!["on_job_complete".into(), "on_job_error".into()]
+                vec![
+                    "on_job_complete".into(),
+                    "on_job_error".into(),
+                    "on_watchdog_alert".into(),
+                ]
             } else {
                 hooks
             },
@@ -382,32 +387,236 @@ impl PluginHost {
                 let hook = hook_name.to_string();
                 let body = format_webhook_body(&url, &hook, &payload);
                 tokio::spawn(async move {
-                    let _ = client.post(&url).json(&body).send().await;
+                    match client.post(&url).json(&body).send().await {
+                        Ok(resp) if !resp.status().is_success() => {
+                            let code = resp.status();
+                            let txt = resp.text().await.unwrap_or_default();
+                            tracing::warn!("Webhook delivery failed ({code}): {txt}");
+                        }
+                        Err(e) => {
+                            tracing::warn!("Webhook network error: {e}");
+                        }
+                        _ => {}
+                    }
                 });
             }
         }
     }
+
+    /// Sends a live test notification to a configured webhook plugin and returns an error
+    /// if the endpoint rejects or fails to receive it.
+    pub async fn test_webhook(&self, plugin_id: &str) -> Result<(), String> {
+        let plugin = self
+            .manifests
+            .read()
+            .await
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .cloned()
+            .ok_or_else(|| format!("Webhook plugin not found: {plugin_id}"))?;
+        let url = plugin
+            .webhook_url
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| "This plugin does not have a webhook URL configured".to_string())?;
+
+        let sample = json!({
+            "jobId": "test",
+            "jobName": "Webhook Connection Test",
+            "runId": "test0000",
+            "status": "success",
+            "mode": "SYNC",
+            "destLabel": "AutoBackup/Test",
+            "bytesTransferred": 1024 * 1024 * 12,
+            "filesTransferred": 5,
+            "avgSpeedBps": 6_400_000.0,
+            "durationMs": 1900,
+            "bwLimit": "Unlimited",
+            "error": Value::Null
+        });
+
+        let body = format_webhook_body(&url, "on_job_complete", &sample);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach webhook URL: {e}"))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(format!("Webhook returned HTTP {status}: {detail}"));
+        }
+        Ok(())
+    }
+}
+
+fn detect_node_name() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME", "USER"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.trim().is_empty() {
+                return v.trim().to_string();
+            }
+        }
+    }
+    std::env::consts::OS.to_string()
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes == 0 {
+        return "0 B".into();
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else if val >= 10.0 {
+        format!("{val:.1} {}", UNITS[idx])
+    } else {
+        format!("{val:.2} {}", UNITS[idx])
+    }
 }
 
 fn format_webhook_body(url: &str, hook: &str, payload: &Value) -> Value {
+    let node = detect_node_name();
     let job_name = payload
         .get("jobName")
         .and_then(|v| v.as_str())
         .unwrap_or("AutoBackup");
-    let status = payload
+    let raw_status = payload
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or(hook);
-    let summary = format!("[AutoBackup] {job_name}: {status}");
+    let dest = payload
+        .get("destLabel")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Cloud");
+    let mode = payload
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("SYNC")
+        .to_uppercase();
+    let bytes = payload
+        .get("bytesTransferred")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let speed = payload
+        .get("avgSpeedBps")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let bw_limit = payload
+        .get("bwLimit")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Unlimited");
+    let run_short: String = payload
+        .get("runId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .chars()
+        .take(8)
+        .collect();
+    let err_msg = payload
+        .get("error")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+
+    let (dot, badge, embed_title, color) = match raw_status {
+        "success" => (
+            "🟢",
+            "SUCCESS",
+            format!("✅ Backup Succeeded: {job_name}"),
+            0x22c55eu32,
+        ),
+        "up_to_date" => (
+            "🔵",
+            "ALREADY SYNCED",
+            format!("ℹ️ Already Synced: {job_name}"),
+            0x3b82f6u32,
+        ),
+        "insufficient_space" => (
+            "🔴",
+            "LOW STORAGE",
+            format!("❌ Storage Full: {job_name}"),
+            0xef4444u32,
+        ),
+        _ => (
+            "🔴",
+            "FAILED",
+            format!("❌ Backup Failed: {job_name}"),
+            0xef4444u32,
+        ),
+    };
+
+    let transfer_summary = if raw_status == "up_to_date" {
+        "No changes".to_string()
+    } else if speed > 0.0 {
+        format!(
+            "{} ({}/s)",
+            format_bytes_short(bytes),
+            format_bytes_short(speed as u64)
+        )
+    } else {
+        format_bytes_short(bytes)
+    };
+
+    // Concise, phone & smartwatch-readable top-level notification line
+    let content_line = match err_msg {
+        Some(err) => {
+            let short_err: String = err.chars().take(120).collect();
+            format!(
+                "{dot} **[{badge}]** `[{node}]` {job_name} → `{dest}` ({transfer_summary}) — {short_err}"
+            )
+        }
+        None => format!(
+            "{dot} **[{badge}]** `[{node}]` {job_name} → `{dest}` ({transfer_summary})"
+        ),
+    };
 
     if url.contains("discord.com/api/webhooks") || url.contains("discordapp.com/api/webhooks") {
-        json!({ "content": summary })
+        let mut fields = vec![
+            json!({ "name": "Device Node", "value": format!("`{node}`"), "inline": true }),
+            json!({ "name": "Status", "value": format!("`{badge}`"), "inline": true }),
+            json!({ "name": "Transferred", "value": format!("`{transfer_summary}`"), "inline": true }),
+            json!({ "name": "Destination Remote", "value": format!("`{dest}`"), "inline": true }),
+            json!({ "name": "Mode", "value": format!("`{mode}`"), "inline": true }),
+            json!({ "name": "Bandwidth Limit", "value": format!("`{bw_limit}`"), "inline": true }),
+        ];
+        if let Some(err) = err_msg {
+            let trimmed_err: String = err.chars().take(500).collect();
+            fields.push(json!({
+                "name": "Error Details",
+                "value": format!("```{trimmed_err}```"),
+                "inline": false
+            }));
+        }
+
+        json!({
+            "username": format!("AutoBackup Hub ({node})"),
+            "content": content_line,
+            "embeds": [{
+                "title": embed_title,
+                "description": format!("Backup job execution summary on device **{node}** for target **{dest}**."),
+                "color": color,
+                "fields": fields,
+                "footer": {
+                    "text": format!("Node: {node} • Log ID: {run_short} • AutoBackup Engine")
+                },
+                "timestamp": chrono::Utc::now().to_rfc3339()
+            }]
+        })
     } else if url.contains("hooks.slack.com") {
-        json!({ "text": summary })
+        json!({ "text": content_line })
     } else {
         json!({
             "event": hook,
-            "summary": summary,
+            "summary": content_line,
             "data": payload
         })
     }

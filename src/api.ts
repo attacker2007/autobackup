@@ -115,6 +115,7 @@ export const api = {
   getPluginsDir: () => invoke<string>("get_plugins_dir"),
   createWebhookPlugin: (name: string, webhookUrl: string, hooks: string[]) =>
     invoke<PluginManifest>("create_webhook_plugin", { name, webhookUrl, hooks }),
+  testWebhookPlugin: (id: string) => invoke<void>("test_webhook_plugin", { id }),
   deletePlugin: (id: string) => invoke<void>("delete_plugin", { id }),
   listPluginCatalog: () => invoke<CatalogPlugin[]>("list_plugin_catalog"),
   installCatalogPlugin: (id: string) =>

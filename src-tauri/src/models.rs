@@ -387,6 +387,7 @@ impl Default for UpdateProgress {
 #[serde(rename_all = "camelCase")]
 pub struct DaemonStatus {
     pub online: bool,
+    pub app_version: String,
     pub rclone_version: Option<String>,
     pub config_path: String,
     pub uptime_seconds: u64,

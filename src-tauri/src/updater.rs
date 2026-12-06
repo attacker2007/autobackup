@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 
@@ -222,7 +222,11 @@ impl UpdateManager {
             .next()
             .filter(|s| !s.is_empty())
             .unwrap_or("autobackup-update.bin");
-        let update_dir = std::env::temp_dir().join("autobackup-updates");
+        let base_temp = app
+            .path()
+            .app_cache_dir()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let update_dir = base_temp.join("autobackup-updates");
         std::fs::create_dir_all(&update_dir)
             .map_err(|e| format!("Failed to create temp update folder: {e}"))?;
         let dest_path = update_dir.join(filename);
@@ -331,32 +335,59 @@ impl UpdateManager {
             }
         }
 
-        self.set_progress(
-            Some(&app),
-            UpdateProgress {
-                stage: "restarting".into(),
-                current_version: info.current_version.clone(),
-                latest_version: Some(info.latest_version.clone()),
-                downloaded_bytes,
-                total_bytes: total_bytes.max(downloaded_bytes),
-                percent: 100.0,
-                message: Some("Installing update and restarting AutoBackup...".into()),
-                release_url: Some(info.release_url.clone()),
-                download_url: Some(download_url.clone()),
-                release_notes: Some(info.release_notes.clone()),
-            },
-        )
-        .await;
+        #[cfg(target_os = "android")]
+        {
+            // On Android, keep the app alive and hand off the downloaded APK path to MainActivity's
+            // FileProvider + ACTION_VIEW package installer bridge (handles REQUEST_INSTALL_PACKAGES).
+            let apk_path = dest_path.to_string_lossy().to_string();
+            self.set_progress(
+                Some(&app),
+                UpdateProgress {
+                    stage: "ready_to_install".into(),
+                    current_version: info.current_version.clone(),
+                    latest_version: Some(info.latest_version.clone()),
+                    downloaded_bytes,
+                    total_bytes: total_bytes.max(downloaded_bytes),
+                    percent: 100.0,
+                    message: Some("Update downloaded — launching Android installer...".into()),
+                    release_url: Some(info.release_url.clone()),
+                    download_url: Some(apk_path),
+                    release_notes: Some(info.release_notes.clone()),
+                },
+            )
+            .await;
+            return Ok(());
+        }
 
-        // Gracefully shut down rclone daemon before replacing binaries
-        daemon.shutdown().await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        #[cfg(not(target_os = "android"))]
+        {
+            self.set_progress(
+                Some(&app),
+                UpdateProgress {
+                    stage: "restarting".into(),
+                    current_version: info.current_version.clone(),
+                    latest_version: Some(info.latest_version.clone()),
+                    downloaded_bytes,
+                    total_bytes: total_bytes.max(downloaded_bytes),
+                    percent: 100.0,
+                    message: Some("Installing update and restarting AutoBackup...".into()),
+                    release_url: Some(info.release_url.clone()),
+                    download_url: Some(download_url.clone()),
+                    release_notes: Some(info.release_notes.clone()),
+                },
+            )
+            .await;
 
-        launch_installer_and_relaunch(&dest_path)?;
+            // Gracefully shut down rclone daemon before replacing binaries
+            daemon.shutdown().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
 
-        // Exit current app so installer can replace files and relaunch cleanly
-        app.exit(0);
-        Ok(())
+            launch_installer_and_relaunch(&dest_path)?;
+
+            // Exit current app so installer can replace files and relaunch cleanly
+            app.exit(0);
+            Ok(())
+        }
     }
 }
 

@@ -236,8 +236,8 @@ export function AnalyticsView({
                             <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{rel}</div>
                           )}
                         </td>
-                        <td>
-                          <strong>{run.jobName}</strong>
+                        <td style={{ maxWidth: 280, whiteSpace: "normal" }}>
+                          <strong style={{ wordBreak: "break-word" }}>{run.jobName}</strong>
                           {run.errorMessage &&
                             (run.status === "failed" || run.status === "insufficient_space") && (
                             <div
@@ -246,14 +246,25 @@ export function AnalyticsView({
                                 color: "var(--danger)",
                                 marginTop: 2,
                                 whiteSpace: "normal",
+                                overflowWrap: "anywhere",
+                                wordBreak: "break-word",
                                 maxWidth: 280,
                               }}
+                              title={run.errorMessage}
                             >
                               {run.errorMessage}
                             </div>
                           )}
                         </td>
-                        <td style={{ color: "var(--text-secondary)" }}>
+                        <td
+                          style={{
+                            color: "var(--text-secondary)",
+                            maxWidth: 260,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                          title={`${run.sourceLabel} → ${run.destLabel}`}
+                        >
                           <code>{run.sourceLabel}</code> → <code>{run.destLabel}</code>
                         </td>
                         <td>

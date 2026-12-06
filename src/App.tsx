@@ -270,9 +270,16 @@ function AppShell({
           status.stage === "available" ||
           status.stage === "downloading" ||
           status.stage === "waiting_for_jobs" ||
+          status.stage === "ready_to_install" ||
           status.stage === "restarting"
         ) {
           setDismissedUpdate(false);
+        }
+        if (status.stage === "ready_to_install" && status.downloadUrl) {
+          const bridge = (
+            window as unknown as { AndroidBridge?: { installApk?: (p: string) => boolean } }
+          ).AndroidBridge;
+          bridge?.installApk?.(status.downloadUrl);
         }
       })
       .then((fn) => {
@@ -340,8 +347,17 @@ function AppShell({
   };
 
   const handleCreateWebhookPlugin = async (name: string, url: string) => {
-    await api.createWebhookPlugin(name, url, ["on_job_complete", "on_job_error"]);
+    await api.createWebhookPlugin(name, url, [
+      "on_job_complete",
+      "on_job_error",
+      "on_watchdog_alert",
+    ]);
     await refreshPlugins();
+  };
+
+  const handleTestWebhookPlugin = async (id: string) => {
+    await api.testWebhookPlugin(id);
+    notify(t.settings.webhookTestSent);
   };
 
   const handleDeletePlugin = async (id: string) => {
@@ -488,6 +504,7 @@ function AppShell({
               stage === "available" ||
               stage === "downloading" ||
               stage === "waiting_for_jobs" ||
+              stage === "ready_to_install" ||
               stage === "installing" ||
               stage === "restarting");
           if (!showBanner) return null;
@@ -497,6 +514,7 @@ function AppShell({
           const downloadUrl = updateProgress?.downloadUrl ?? updateInfo?.downloadUrl;
           const isDownloading = stage === "downloading";
           const isWaiting = stage === "waiting_for_jobs";
+          const isReadyToInstall = stage === "ready_to_install";
           const isRestarting = stage === "installing" || stage === "restarting";
 
           return (
@@ -534,6 +552,24 @@ function AppShell({
                 )}
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {isReadyToInstall && downloadUrl && (
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      const bridge = (
+                        window as unknown as {
+                          AndroidBridge?: { installApk?: (p: string) => boolean };
+                        }
+                      ).AndroidBridge;
+                      if (!bridge?.installApk?.(downloadUrl) && releaseUrl) {
+                        window.open(releaseUrl, "_blank", "noopener,noreferrer");
+                      }
+                    }}
+                  >
+                    <Download size={14} />
+                    {t.settings.updateInstallRestart}
+                  </button>
+                )}
                 {isWaiting && (
                   <button
                     className="btn btn-primary btn-sm"
@@ -543,7 +579,7 @@ function AppShell({
                     {t.settings.updateRestartNow}
                   </button>
                 )}
-                {!isDownloading && !isWaiting && !isRestarting && (
+                {!isDownloading && !isWaiting && !isReadyToInstall && !isRestarting && (
                   <>
                     {downloadUrl ? (
                       <button
@@ -626,6 +662,7 @@ function AppShell({
             onInstallPluginFromUrl={handleInstallPluginFromUrl}
             onInstallPluginFromFile={handleInstallPluginFromFile}
             onCreateWebhookPlugin={handleCreateWebhookPlugin}
+            onTestWebhookPlugin={handleTestWebhookPlugin}
             onDeletePlugin={handleDeletePlugin}
             onCheckUpdates={() => checkUpdates(false)}
             onOpenPermissions={() => setPermissionsOpen(true)}

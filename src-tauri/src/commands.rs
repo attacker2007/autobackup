@@ -706,6 +706,11 @@ pub async fn create_webhook_plugin(
 }
 
 #[tauri::command]
+pub async fn test_webhook_plugin(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.plugins.test_webhook(&id).await
+}
+
+#[tauri::command]
 pub async fn delete_plugin(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.plugins.delete_plugin(&id).await
 }

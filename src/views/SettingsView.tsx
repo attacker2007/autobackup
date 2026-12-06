@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Download, FileUp, Link2, Plus, Puzzle, RotateCw, Save, ShieldCheck, Trash2 } from "lucide-react";
+import { Download, FileUp, Link2, Plus, Puzzle, RotateCw, Save, Send, ShieldCheck, Trash2 } from "lucide-react";
 import { ErrorCard } from "../components/ErrorCard";
 import { Hint } from "../components/Hint";
 import { useI18n } from "../i18n";
@@ -21,6 +21,7 @@ interface SettingsViewProps {
   onInstallPluginFromUrl: (url: string) => Promise<void>;
   onInstallPluginFromFile: () => Promise<void>;
   onCreateWebhookPlugin: (name: string, url: string) => Promise<void>;
+  onTestWebhookPlugin: (id: string) => Promise<void>;
   onDeletePlugin: (id: string) => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onOpenPermissions: () => void;
@@ -40,6 +41,7 @@ export function SettingsView({
   onInstallPluginFromUrl,
   onInstallPluginFromFile,
   onCreateWebhookPlugin,
+  onTestWebhookPlugin,
   onDeletePlugin,
   onCheckUpdates,
   onOpenPermissions,
@@ -346,15 +348,33 @@ export function SettingsView({
                     gap: 10,
                   }}
                 >
-                  <div style={{ minWidth: 0 }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
                     <strong>
                       {p.name} <span className="badge">v{p.version}</span>
                     </strong>
-                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: "var(--text-muted)",
+                        overflowWrap: "anywhere",
+                        wordBreak: "break-word",
+                      }}
+                    >
                       {p.description}
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
+                    {p.webhookUrl && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => runPluginAction(() => onTestWebhookPlugin(p.id))}
+                        title={t.settings.webhookTest}
+                      >
+                        <Send size={13} />
+                        {t.settings.webhookTest}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -375,7 +395,14 @@ export function SettingsView({
           </div>
         )}
 
-        <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+        <div
+          style={{
+            fontSize: 11.5,
+            color: "var(--text-muted)",
+            overflowWrap: "anywhere",
+            wordBreak: "break-word",
+          }}
+        >
           {t.settings.pluginsDir}: <code>{pluginsDir || "—"}</code>
         </div>
       </div>
@@ -634,26 +661,43 @@ export function SettingsView({
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-            gap: 10,
+            gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
+            gap: 12,
             fontSize: 12.5,
           }}
         >
-          <div>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ color: "var(--text-muted)" }}>{t.settings.appVersion}</div>
+            <strong>{daemonStatus?.appVersion ? `v${daemonStatus.appVersion}` : "—"}</strong>
+          </div>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ color: "var(--text-muted)" }}>{t.settings.platform}</div>
+            <strong style={{ textTransform: "capitalize" }}>{daemonStatus?.platform ?? "—"}</strong>
+          </div>
+          <div style={{ minWidth: 0 }}>
             <div style={{ color: "var(--text-muted)" }}>{t.settings.rcloneVersion}</div>
             <strong>{daemonStatus?.rcloneVersion ?? "—"}</strong>
           </div>
-          <div>
+          <div style={{ minWidth: 0 }}>
             <div style={{ color: "var(--text-muted)" }}>{t.settings.uptime}</div>
             <strong>{formatDuration((daemonStatus?.uptimeSeconds ?? 0) * 1000)}</strong>
           </div>
-          <div>
+          <div style={{ minWidth: 0 }}>
             <div style={{ color: "var(--text-muted)" }}>{t.settings.restarts}</div>
             <strong>{daemonStatus?.restartCount ?? 0}</strong>
           </div>
-          <div>
+          <div style={{ minWidth: 0, gridColumn: "1 / -1" }}>
             <div style={{ color: "var(--text-muted)" }}>{t.settings.configPath}</div>
-            <code style={{ fontSize: 11.5 }}>{daemonStatus?.configPath ?? "—"}</code>
+            <code
+              style={{
+                fontSize: 11.5,
+                display: "block",
+                overflowWrap: "anywhere",
+                wordBreak: "break-word",
+              }}
+            >
+              {daemonStatus?.configPath ?? "—"}
+            </code>
           </div>
         </div>
       </div>

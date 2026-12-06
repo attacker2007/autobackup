@@ -36,6 +36,17 @@ export function diagnoseError(err: unknown): ErrorGuidance {
     };
   }
 
+  if (lower.includes("os error 112") || lower.includes("not enough space on the disk") || lower.includes("not enough local disk space")) {
+    return {
+      title: "Not enough local disk space for temporary ZIP archive",
+      steps: [
+        "Your cloud storage is fine — this error occurred on your local drive while creating the temporary .zip file before uploading.",
+        "Free up space on your local drive, or edit this job and uncheck 'Zip folder before uploading' to upload files directly without needing local temp space.",
+      ],
+      raw,
+    };
+  }
+
   if (lower.includes("not enough storage") || lower.includes("storagequotaexceeded") || lower.includes("quota exceeded") || lower.includes("insufficient_space")) {
     return {
       title: "Not enough storage space at destination",

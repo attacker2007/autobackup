@@ -33,6 +33,10 @@ pub struct TransferEstimate {
     pub files_to_transfer: u64,
     pub bytes_to_transfer: u64,
     pub deletes: u64,
+    pub listed: u64,
+    pub checks: u64,
+    pub errors: u64,
+    pub last_error: Option<String>,
 }
 
 struct DaemonInner {
@@ -212,6 +216,7 @@ impl RcloneDaemon {
         let inner = self.inner.lock().await;
         DaemonStatus {
             online,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             rclone_version: inner.rclone_version.clone(),
             config_path: self.config_path.to_string_lossy().to_string(),
             uptime_seconds: inner
@@ -551,8 +556,33 @@ impl RcloneDaemon {
                         .get("deletes")
                         .and_then(|x| x.as_u64())
                         .unwrap_or(estimate.deletes);
+                    estimate.listed = stats
+                        .get("listed")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(estimate.listed);
+                    estimate.checks = stats
+                        .get("checks")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(estimate.checks);
+                    estimate.errors = stats
+                        .get("errors")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(estimate.errors);
+                    if let Some(le) = stats
+                        .get("lastError")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        estimate.last_error = Some(le.to_string());
+                    }
                 }
             }
+        }
+
+        if estimate.errors > 0 {
+            return Err(estimate.last_error.unwrap_or_else(|| {
+                format!("Pre-flight check encountered {} error(s)", estimate.errors)
+            }));
         }
 
         Ok(estimate)
@@ -662,6 +692,7 @@ impl RcloneDaemon {
         job: &TransferJob,
         use_smart_filters: bool,
         override_bw_limit: Option<&str>,
+        override_dst_filename: Option<&str>,
     ) -> Result<u64, String> {
         self.ensure_running().await?;
         let mut config_override = json!({
@@ -713,6 +744,10 @@ impl RcloneDaemon {
                 .map(|n| n.to_string_lossy().to_string())
                 .ok_or_else(|| "Invalid source file name".to_string())?;
 
+            let dst_name = override_dst_filename
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| file_name.clone());
             let endpoint = match job.mode {
                 crate::models::TransferMode::Move => "operations/movefile",
                 _ => "operations/copyfile",
@@ -721,7 +756,7 @@ impl RcloneDaemon {
                 "srcFs": parent,
                 "srcRemote": file_name,
                 "dstFs": job.dest_fs(),
-                "dstRemote": file_name,
+                "dstRemote": dst_name,
                 "_async": true,
                 "_group": format!("job/{}", job.id),
                 "_config": config_override
@@ -1561,6 +1596,41 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Estimates total uncompressed bytes of a local directory (respecting smart filters).
+pub fn estimate_local_dir_bytes(source_dir: &Path, skip_smart_filters: bool) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![source_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if skip_smart_filters
+                && (name == "node_modules"
+                    || name == ".DS_Store"
+                    || name == "Thumbs.db"
+                    || name == "desktop.ini"
+                    || name.ends_with(".tmp")
+                    || name.starts_with("~$"))
+            {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    files += 1;
+                    bytes = bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    (files, bytes)
 }
 
 /// Compresses a local directory into a standards-compliant Deflate `.zip` archive so folders
