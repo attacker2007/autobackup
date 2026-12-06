@@ -313,6 +313,50 @@ export function ServicesView({
     }
   };
 
+  const handleSyncFullNearby = async () => {
+    if (!selectedNearby) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await api.syncFullFromNearbyDevice(
+        selectedNearby.ip,
+        selectedNearby.port,
+        pairPin
+      );
+      onNotify(
+        `${t.services.pairFullSynced} (${res.servicesImported} services, ${res.pluginsImported} plugins)`
+      );
+      setPairOpen(false);
+      setPairPin("");
+      setSelectedNearby(null);
+      await onRefresh();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSendFileToNearby = async () => {
+    if (!selectedNearby) return;
+    setError(null);
+    try {
+      const file = await api.pickFile();
+      if (!file) return;
+      setSaving(true);
+      const savedPath = await api.sendFileToNearbyDevice(
+        selectedNearby.ip,
+        selectedNearby.port,
+        file
+      );
+      onNotify(`${t.services.pairFileSent}: ${savedPath}`);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const selectedProvider =
     PROVIDERS.find((p) => p.id === providerId) ?? PROVIDERS[0];
 
@@ -1802,12 +1846,26 @@ export function ServicesView({
                         onChange={(e) => setPairPin(e.target.value)}
                       />
                     </div>
-                    <div className="modal-footer">
-                      <button type="button" className="btn" onClick={() => setPairOpen(false)}>
-                        {t.services.cancel}
+                    <div className="modal-footer" style={{ flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={saving}
+                        onClick={handleSendFileToNearby}
+                      >
+                        <Upload size={14} />
+                        {t.services.pairSendFile}
                       </button>
-                      <button type="submit" className="btn btn-primary" disabled={saving}>
-                        {saving ? t.common.loading : t.services.pairImportNearby}
+                      <button type="submit" className="btn" disabled={saving}>
+                        {t.services.pairImportNearby}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={saving || pairPin.trim().length < 4}
+                        onClick={handleSyncFullNearby}
+                      >
+                        {saving ? t.common.loading : t.services.pairSyncFullNearby}
                       </button>
                     </div>
                   </form>

@@ -154,6 +154,7 @@ export interface PluginManifest {
   enabled: boolean;
   entry: string | null;
   webhookUrl?: string | null;
+  settings?: Record<string, string>;
 }
 
 export interface DryRunResult {
@@ -201,6 +202,7 @@ export interface CatalogPlugin {
   hooks: string[];
   installed: boolean;
   enabled: boolean;
+  settings?: Record<string, string>;
 }
 
 export interface UpdateInfo {
@@ -289,6 +291,27 @@ export interface TaskProgress {
   detail: string;
   percent: number | null;
   active: boolean;
+}
+
+export interface PeerDeviceStats {
+  ip: string;
+  port: number;
+  deviceName: string;
+  platform: string;
+  appVersion: string;
+  daemonOnline: boolean;
+  speedBps: number;
+  activeJobs: number;
+  totalBytesToday: number;
+  totalBytes30d: number;
+  totalRuns: number;
+  successRate: number;
+}
+
+export interface FullSyncResult {
+  servicesImported: number;
+  pluginsImported: number;
+  settingsSynced: boolean;
 }
 
 export interface JobPreflightEvent {

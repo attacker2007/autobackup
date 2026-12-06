@@ -10,6 +10,7 @@ import type {
   CreateRemoteInput,
   DaemonStatus,
   DryRunResult,
+  FullSyncResult,
   IntegrityResult,
   JobPreflightEvent,
   LiveStats,
@@ -17,6 +18,7 @@ import type {
   NearbyDevice,
   NearbyShareInfo,
   PairingExport,
+  PeerDeviceStats,
   PkceOAuthInput,
   PluginManifest,
   RemoteEntry,
@@ -94,6 +96,14 @@ export const api = {
     invoke<NearbyDevice[]>("discover_nearby_devices", { timeoutMs }),
   importFromNearbyDevice: (ip: string, port: number, pin: string) =>
     invoke<number>("import_from_nearby_device", { ip, port, pin }),
+  syncFullFromNearbyDevice: (ip: string, port: number, pin: string) =>
+    invoke<FullSyncResult>("sync_full_from_nearby_device", { ip, port, pin }),
+  sendFileToNearbyDevice: (ip: string, port: number, localPath: string) =>
+    invoke<string>("send_file_to_nearby_device", { ip, port, localPath }),
+  getNearbyPeerStats: (timeoutMs = 2000) =>
+    invoke<PeerDeviceStats[]>("get_nearby_peer_stats", { timeoutMs }),
+  updateDevicePowerState: (metered: boolean, batteryPct: number | null, charging: boolean) =>
+    invoke<void>("update_device_power_state", { metered, batteryPct, charging }),
   syncServicesPush: (hubRemote: string, passphrase: string) =>
     invoke<number>("sync_services_push", { hubRemote, passphrase }),
   syncServicesPull: (hubRemote: string, passphrase: string) =>
@@ -112,6 +122,8 @@ export const api = {
   listPlugins: () => invoke<PluginManifest[]>("list_plugins"),
   togglePlugin: (id: string, enabled: boolean) =>
     invoke<PluginManifest>("toggle_plugin", { id, enabled }),
+  updatePluginSettings: (id: string, settings: Record<string, string>) =>
+    invoke<PluginManifest>("update_plugin_settings", { id, settings }),
   getPluginsDir: () => invoke<string>("get_plugins_dir"),
   createWebhookPlugin: (name: string, webhookUrl: string, hooks: string[]) =>
     invoke<PluginManifest>("create_webhook_plugin", { name, webhookUrl, hooks }),

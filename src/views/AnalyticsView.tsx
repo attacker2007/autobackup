@@ -1,13 +1,15 @@
-import { useState } from "react";
-import { BarChart3, RefreshCw } from "lucide-react";
+import { useEffect, useState } from "react";
+import { BarChart3, RefreshCw, Wifi } from "lucide-react";
+import { api } from "../api";
 import { useI18n } from "../i18n";
-import type { AnalyticsSummary, TransferRun } from "../types";
+import type { AnalyticsSummary, PeerDeviceStats, TransferRun } from "../types";
 import { formatBytes, formatDuration, formatRelativeTime, formatSpeed, formatTimestamp } from "../utils/format";
 
 interface AnalyticsViewProps {
   analytics: AnalyticsSummary | null;
   runs: TransferRun[];
   loading: boolean;
+  enabledPlugins: Set<string>;
   onRefresh: () => Promise<void>;
 }
 
@@ -15,10 +17,34 @@ export function AnalyticsView({
   analytics,
   runs,
   loading,
+  enabledPlugins,
   onRefresh,
 }: AnalyticsViewProps) {
   const { t, locale } = useI18n();
   const [statusFilter, setStatusFilter] = useState<"all" | "success" | "failed">("all");
+  const [peerStats, setPeerStats] = useState<PeerDeviceStats[]>([]);
+  const [scanningPeers, setScanningPeers] = useState(false);
+
+  const hasDeviceHub =
+    enabledPlugins.has("device-sync-hub") || enabledPlugins.has("qr-device-pairing");
+
+  const refreshPeerStats = async () => {
+    setScanningPeers(true);
+    try {
+      const list = await api.getNearbyPeerStats(2000);
+      setPeerStats(list);
+    } catch {
+      // LAN discovery unavailable or no peers
+    } finally {
+      setScanningPeers(false);
+    }
+  };
+
+  useEffect(() => {
+    if (hasDeviceHub) {
+      refreshPeerStats();
+    }
+  }, [hasDeviceHub]);
 
   const filteredRuns = runs.filter((r) => {
     if (statusFilter === "success") return r.status === "success" || r.status === "up_to_date";
@@ -53,6 +79,62 @@ export function AnalyticsView({
           <RefreshCw size={15} />
         </button>
       </div>
+
+      {hasDeviceHub && (
+        <div className="card" style={{ marginBottom: 18 }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+              marginBottom: 10,
+            }}
+          >
+            <strong style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <Wifi size={15} />
+              {t.analytics.linkedDevicesTitle}
+            </strong>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={scanningPeers}
+              onClick={refreshPeerStats}
+            >
+              <RefreshCw size={13} />
+              {t.analytics.scanPeerStats}
+            </button>
+          </div>
+
+          {peerStats.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+              {scanningPeers ? t.common.loading : t.analytics.noPeerStats}
+            </div>
+          ) : (
+            <div className="kpi-grid" style={{ marginBottom: 0 }}>
+              {peerStats.map((peer) => (
+                <div key={`${peer.ip}:${peer.port}`} className="kpi-card">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    <strong>{peer.deviceName}</strong>
+                    <span className="badge">{peer.platform}</span>
+                  </div>
+                  <div className="kpi-value" style={{ fontSize: 17 }}>
+                    {formatSpeed(peer.speedBps)} · {peer.activeJobs} active
+                  </div>
+                  <div className="kpi-meta">
+                    {t.analytics.today}: {formatBytes(peer.totalBytesToday)} ·{" "}
+                    {t.analytics.last30d}: {formatBytes(peer.totalBytes30d)}
+                  </div>
+                  <div className="kpi-meta">
+                    {peer.totalRuns} {t.analytics.totalRuns} · {peer.successRate.toFixed(1)}% · v{peer.appVersion}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {!analytics || analytics.totalRuns === 0 ? (
         <div className="card empty-state">

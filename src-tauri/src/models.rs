@@ -257,7 +257,7 @@ impl Default for AppSettings {
             session_keepalive_mins: 30,
             notifications_enabled: true,
             oauth_broker_url: String::new(),
-            pause_on_metered: false,
+            pause_on_metered: cfg!(target_os = "android"),
             auto_update: true,
             max_retries: 2,
             retry_delay_secs: 30,
@@ -278,6 +278,8 @@ pub struct PluginManifest {
     pub entry: Option<String>,
     #[serde(default)]
     pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub settings: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,6 +340,8 @@ pub struct CatalogPlugin {
     pub hooks: Vec<String>,
     pub installed: bool,
     pub enabled: bool,
+    #[serde(default)]
+    pub settings: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -451,4 +455,29 @@ pub struct TaskProgress {
     pub detail: String,
     pub percent: Option<f64>,
     pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerDeviceStats {
+    pub ip: String,
+    pub port: u16,
+    pub device_name: String,
+    pub platform: String,
+    pub app_version: String,
+    pub daemon_online: bool,
+    pub speed_bps: f64,
+    pub active_jobs: usize,
+    pub total_bytes_today: u64,
+    pub total_bytes_30d: u64,
+    pub total_runs: u64,
+    pub success_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FullSyncResult {
+    pub services_imported: usize,
+    pub plugins_imported: usize,
+    pub settings_synced: bool,
 }

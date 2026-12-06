@@ -1,5 +1,19 @@
 import React, { useEffect, useState } from "react";
-import { Download, FileUp, Link2, Plus, Puzzle, RotateCw, Save, Send, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Download,
+  FileUp,
+  Link2,
+  Plus,
+  Puzzle,
+  RotateCw,
+  Save,
+  Send,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+} from "lucide-react";
 import { ErrorCard } from "../components/ErrorCard";
 import { Hint } from "../components/Hint";
 import { useI18n } from "../i18n";
@@ -17,6 +31,7 @@ interface SettingsViewProps {
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onRestartDaemon: () => Promise<void>;
   onTogglePlugin: (id: string, enabled: boolean) => Promise<void>;
+  onUpdatePluginSettings: (id: string, settings: Record<string, string>) => Promise<void>;
   onInstallCatalogPlugin: (id: string) => Promise<void>;
   onInstallPluginFromUrl: (url: string) => Promise<void>;
   onInstallPluginFromFile: () => Promise<void>;
@@ -37,6 +52,7 @@ export function SettingsView({
   onSaveSettings,
   onRestartDaemon,
   onTogglePlugin,
+  onUpdatePluginSettings,
   onInstallCatalogPlugin,
   onInstallPluginFromUrl,
   onInstallPluginFromFile,
@@ -57,7 +73,104 @@ export function SettingsView({
   const [pluginUrl, setPluginUrl] = useState("");
   const [whName, setWhName] = useState("");
   const [whUrl, setWhUrl] = useState("");
+  const [expandedPluginId, setExpandedPluginId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const pluginSettingDefs = (
+    pluginId: string
+  ): Array<{
+    key: string;
+    label: string;
+    defaultValue: string;
+    options: Array<{ value: string; label: string }>;
+  }> => {
+    if (pluginId === "storage-saver") {
+      return [
+        {
+          key: "compression_level",
+          label: t.settings.psCompressionLevel,
+          defaultValue: "balanced",
+          options: [
+            { value: "fast", label: t.settings.psCompFast },
+            { value: "balanced", label: t.settings.psCompBalanced },
+            { value: "maximum", label: t.settings.psCompMax },
+          ],
+        },
+        {
+          key: "skip_incompressible",
+          label: t.settings.psSkipIncompressible,
+          defaultValue: "true",
+          options: [
+            { value: "true", label: t.settings.psSkipYes },
+            { value: "false", label: t.settings.psSkipNo },
+          ],
+        },
+        {
+          key: "cpu_profile",
+          label: t.settings.psCpuProfile,
+          defaultValue: "gentle",
+          options: [
+            { value: "eco", label: t.settings.psCpuEco },
+            { value: "gentle", label: t.settings.psCpuGentle },
+            { value: "turbo", label: t.settings.psCpuTurbo },
+          ],
+        },
+      ];
+    }
+    if (pluginId === "smart-optimizer") {
+      return [
+        {
+          key: "filter_preset",
+          label: t.settings.psFilterPreset,
+          defaultValue: "dev_full",
+          options: [
+            { value: "dev_full", label: t.settings.psFilterDevFull },
+            { value: "standard", label: t.settings.psFilterStandard },
+            { value: "off", label: t.settings.psFilterOff },
+          ],
+        },
+        {
+          key: "daytime_bw_cap",
+          label: t.settings.psDaytimeCap,
+          defaultValue: "10M",
+          options: [
+            { value: "5M", label: "5 MB/s" },
+            { value: "10M", label: "10 MB/s" },
+            { value: "25M", label: "25 MB/s" },
+            { value: "off", label: t.settings.psCapOff },
+          ],
+        },
+      ];
+    }
+    if (pluginId === "transfer-safety-suite") {
+      return [
+        {
+          key: "auto_post_verify",
+          label: t.settings.psAutoVerify,
+          defaultValue: "true",
+          options: [
+            { value: "true", label: t.settings.psAutoVerifyYes },
+            { value: "false", label: t.settings.psAutoVerifyNo },
+          ],
+        },
+      ];
+    }
+    if (pluginId === "alerts-watchdog") {
+      return [
+        {
+          key: "failure_threshold",
+          label: t.settings.psFailThreshold,
+          defaultValue: "2",
+          options: [
+            { value: "1", label: t.settings.psFail1 },
+            { value: "2", label: t.settings.psFail2 },
+            { value: "3", label: t.settings.psFail3 },
+          ],
+        },
+      ];
+    }
+    return [];
+  };
 
   const hasWebhookPlugin =
     enabledPlugins.has("alerts-watchdog") || enabledPlugins.has("webhook-alerts");
@@ -173,66 +286,126 @@ export function SettingsView({
           {t.settings.pluginStore}
         </div>
         <div className="stack" style={{ marginBottom: 14 }}>
-          {catalog.map((item) => (
-            <div
-              key={item.id}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                padding: "10px 12px",
-                borderRadius: "var(--radius-sm)",
-                background: "var(--bg-subtle)",
-                gap: 12,
-                flexWrap: "wrap",
-              }}
-            >
-              <div style={{ minWidth: 200, flex: 1 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <strong>{item.name}</strong>
-                  <span className="badge">{item.category}</span>
-                  <span className="badge">v{item.version}</span>
+          {catalog.map((item) => {
+            const settingFields = pluginSettingDefs(item.id);
+            const isExpanded = expandedPluginId === item.id;
+            const currentSettings = item.settings ?? {};
+            return (
+              <div
+                key={item.id}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  padding: "10px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-subtle)",
+                  gap: 10,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ minWidth: 200, flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <strong>{item.name}</strong>
+                      <span className="badge">{item.category}</span>
+                      <span className="badge">v{item.version}</span>
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
+                      {item.description}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
+                    {!item.installed ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => runPluginAction(() => onInstallCatalogPlugin(item.id))}
+                        title={t.settings.installPlugin}
+                      >
+                        <Plus size={13} />
+                        {t.settings.installPlugin}
+                      </button>
+                    ) : (
+                      <>
+                        {settingFields.length > 0 && (
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${isExpanded ? "btn-primary" : ""}`}
+                            onClick={() =>
+                              setExpandedPluginId(isExpanded ? null : item.id)
+                            }
+                            title={t.settings.pluginSettingsBtn}
+                          >
+                            <SlidersHorizontal size={13} />
+                            {t.settings.pluginSettingsBtn}
+                            {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() =>
+                            runPluginAction(() => onTogglePlugin(item.id, !item.enabled))
+                          }
+                          title={item.enabled ? "Disable plugin" : "Enable plugin"}
+                        >
+                          {item.enabled ? "ON" : "OFF"}
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => runPluginAction(() => onDeletePlugin(item.id))}
+                          title={t.settings.uninstallPlugin}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
-                <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                  {item.description}
-                </div>
-              </div>
-              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                {!item.installed ? (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => runPluginAction(() => onInstallCatalogPlugin(item.id))}
-                    title={t.settings.installPlugin}
+
+                {item.installed && isExpanded && settingFields.length > 0 && (
+                  <div
+                    className="form-grid"
+                    style={{
+                      paddingTop: 10,
+                      borderTop: "1px solid var(--border-color)",
+                    }}
                   >
-                    <Plus size={13} />
-                    {t.settings.installPlugin}
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() =>
-                        runPluginAction(() => onTogglePlugin(item.id, !item.enabled))
-                      }
-                      title={item.enabled ? "Disable plugin" : "Enable plugin"}
-                    >
-                      {item.enabled ? "ON" : "OFF"}
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      onClick={() => runPluginAction(() => onDeletePlugin(item.id))}
-                      title={t.settings.uninstallPlugin}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </>
+                    {settingFields.map((field) => (
+                      <div key={field.key} className="field">
+                        <label>{field.label}</label>
+                        <select
+                          className="select"
+                          value={currentSettings[field.key] ?? field.defaultValue}
+                          onChange={(e) => {
+                            const next = {
+                              ...currentSettings,
+                              [field.key]: e.target.value,
+                            };
+                            runPluginAction(() => onUpdatePluginSettings(item.id, next));
+                          }}
+                        >
+                          {field.options.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* Install Custom Plugin from URL or JSON file (no hidden folders needed) */}

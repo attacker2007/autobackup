@@ -1,8 +1,11 @@
 #[cfg(test)]
 mod tests {
     use crate::db::Database;
+    use crate::engine::nearby::{decrypt_full_bundle, encrypt_full_bundle, FullConfigPayload};
     use crate::engine::pairing::{export_pairing_bundle, import_pairing_bundle};
-    use crate::engine::rcd::{normalize_local_path, rename_remote_in_ini, zip_directory};
+    use crate::engine::rcd::{
+        is_already_compressed, normalize_local_path, rename_remote_in_ini, zip_directory,
+    };
     use crate::models::{CreateJobInput, TransferMode, TransferRun};
     use crate::plugins::PluginHost;
     use crate::scheduler::{compute_next_run, validate_cron};
@@ -285,20 +288,31 @@ mod tests {
         let catalog = host.catalog().await;
         assert_eq!(catalog.len(), 7);
         assert!(catalog.iter().any(|p| p.id == "transfer-safety-suite" && p.version == "2.0.0"));
-        assert!(catalog.iter().any(|p| p.id == "device-sync-hub" && p.version == "2.0.0"));
+        assert!(catalog.iter().any(|p| p.id == "device-sync-hub" && p.version == "2.1.0"));
         assert!(catalog.iter().any(|p| p.id == "cloud-explorer" && p.version == "1.1.0"));
-        assert!(catalog.iter().any(|p| p.id == "storage-saver" && p.version == "2.0.0"));
-        assert!(catalog.iter().any(|p| p.id == "smart-optimizer" && p.version == "2.0.0"));
+        assert!(catalog.iter().any(|p| p.id == "storage-saver" && p.version == "2.1.0"));
+        assert!(catalog.iter().any(|p| p.id == "smart-optimizer" && p.version == "2.1.0"));
         assert!(catalog.iter().any(|p| p.id == "alerts-watchdog" && p.version == "2.0.0"));
         assert!(catalog.iter().any(|p| p.id == "crypt-vault" && p.version == "1.0.0"));
         assert!(catalog.iter().all(|p| !p.installed));
 
         let installed = host.install_catalog_plugin("device-sync-hub").await.unwrap();
         assert!(installed.enabled);
-        assert_eq!(installed.version, "2.0.0");
+        assert_eq!(installed.version, "2.1.0");
         assert!(host.is_enabled("qr-device-pairing").await);
         assert!(host.is_enabled("cloud-config-sync").await);
         assert_eq!(host.list().await.len(), 1);
+
+        // Plugin settings persistence
+        let mut settings = std::collections::HashMap::new();
+        settings.insert("compression_level".into(), "maximum".into());
+        host.install_catalog_plugin("storage-saver").await.unwrap();
+        host.update_settings("storage-saver", settings).await.unwrap();
+        assert_eq!(
+            host.get_setting("storage-saver", "compression_level").await.as_deref(),
+            Some("maximum")
+        );
+        host.delete_plugin("storage-saver").await.unwrap();
 
         let disabled = host.set_enabled("device-sync-hub", false).await.unwrap();
         assert!(!disabled.enabled);
@@ -320,14 +334,21 @@ mod tests {
         std::fs::write(src.join("temp.tmp"), "ignore me").unwrap();
         std::fs::write(src.join("node_modules/pkg/index.js"), "ignore me").unwrap();
 
+        assert!(is_already_compressed("photos/vacation.JPG"));
+        assert!(is_already_compressed("archive.zip"));
+        assert!(!is_already_compressed("src/main.ts"));
+        assert!(!is_already_compressed("notes.txt"));
+
+        std::fs::write(src.join("photo.jpg"), vec![0xFFu8, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4]).unwrap();
+
         let out_fast = dir.join("project_fast.zip");
         let (count_fast, bytes_fast) =
             zip_directory(&src, &out_fast, true, false).expect("Fast zip should succeed");
         let out_best = dir.join("project_best.zip");
         let (count_best, bytes_best) =
             zip_directory(&src, &out_best, true, true).expect("Max zip should succeed");
-        assert_eq!(count_fast, 2);
-        assert_eq!(count_best, 2);
+        assert_eq!(count_fast, 3);
+        assert_eq!(count_best, 3);
         assert!(bytes_fast > 0);
         assert!(bytes_best > 0 && bytes_best <= bytes_fast);
         assert!(out_best.is_file());
@@ -349,8 +370,22 @@ mod tests {
         let host = PluginHost::new(&dir);
         let list = host.reload().await.unwrap();
         assert!(!legacy_dir.exists(), "Legacy plugin folder should be cleaned up");
-        assert!(list.iter().any(|p| p.id == "device-sync-hub" && p.enabled && p.version == "2.0.0"));
+        assert!(list.iter().any(|p| p.id == "device-sync-hub" && p.enabled && p.version == "2.1.0"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_device_sync_bundle_roundtrip() {
+        let payload = FullConfigPayload {
+            rclone_conf: "[gdrive]\ntype = drive\n".into(),
+            settings: crate::models::AppSettings::default(),
+            plugins: vec![],
+        };
+        let enc = encrypt_full_bundle(&payload, "2468").unwrap();
+        assert!(enc.starts_with("AB4:"));
+        assert!(decrypt_full_bundle(&enc, "0000").is_err());
+        let dec = decrypt_full_bundle(&enc, "2468").unwrap();
+        assert!(dec.rclone_conf.contains("[gdrive]"));
     }
 }

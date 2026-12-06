@@ -23,6 +23,13 @@ struct ActiveRun {
     temp_zip_path: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DevicePowerState {
+    pub metered: bool,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+}
+
 pub struct JobScheduler {
     db: Arc<Database>,
     daemon: Arc<RcloneDaemon>,
@@ -30,6 +37,7 @@ pub struct JobScheduler {
     plugins: Arc<PluginHost>,
     active: Mutex<HashMap<String, ActiveRun>>,
     app_handle: RwLock<Option<AppHandle>>,
+    power_state: RwLock<DevicePowerState>,
 }
 
 impl JobScheduler {
@@ -46,7 +54,13 @@ impl JobScheduler {
             plugins,
             active: Mutex::new(HashMap::new()),
             app_handle: RwLock::new(None),
+            power_state: RwLock::new(DevicePowerState::default()),
         })
+    }
+
+    pub async fn update_power_state(&self, state: DevicePowerState) {
+        let mut guard = self.power_state.write().await;
+        *guard = state;
     }
 
     pub async fn set_app_handle(&self, handle: AppHandle) {
@@ -260,19 +274,68 @@ impl JobScheduler {
             }
         }
 
-        // Check active plugins that influence transfer behavior
+        // Read active plugin settings that influence transfer, scanning, and compression behavior
         let use_smart_filters = self.plugins.is_enabled("smart-filters").await;
+        let filter_preset = if use_smart_filters {
+            self.plugins
+                .get_setting("smart-optimizer", "filter_preset")
+                .await
+                .unwrap_or_else(|| "dev_full".into())
+        } else {
+            "off".into()
+        };
+
         let use_bw_scheduler = self.plugins.is_enabled("bandwidth-scheduler").await;
-        let use_max_compression = self.plugins.is_enabled("storage-saver").await;
-        let override_bw = if use_bw_scheduler && job.bw_limit.trim().is_empty() {
-            let hour = Local::now().hour();
-            if (9..18).contains(&hour) {
-                Some("10M")
-            } else {
-                None
-            }
+        let daytime_cap = if use_bw_scheduler {
+            self.plugins
+                .get_setting("smart-optimizer", "daytime_bw_cap")
+                .await
+                .unwrap_or_else(|| "10M".into())
+        } else {
+            "off".into()
+        };
+        let override_bw = if use_bw_scheduler
+            && daytime_cap != "off"
+            && job.bw_limit.trim().is_empty()
+            && (9..18).contains(&Local::now().hour())
+        {
+            Some(daytime_cap.as_str())
         } else {
             None
+        };
+
+        let storage_saver_on = self.plugins.is_enabled("storage-saver").await;
+        let comp_setting = if storage_saver_on {
+            self.plugins
+                .get_setting("storage-saver", "compression_level")
+                .await
+                .unwrap_or_else(|| "balanced".into())
+        } else {
+            "fast".into()
+        };
+        let compression_level: u32 = match comp_setting.as_str() {
+            "maximum" => 9,
+            "balanced" => 6,
+            _ => 1,
+        };
+        let skip_incompressible = self
+            .plugins
+            .get_setting("storage-saver", "skip_incompressible")
+            .await
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let cpu_profile = self
+            .plugins
+            .get_setting("storage-saver", "cpu_profile")
+            .await
+            .unwrap_or_else(|| "gentle".into());
+        let max_workers: usize = match cpu_profile.as_str() {
+            "eco" => 1,
+            "turbo" => std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 6),
+            _ => crate::engine::rcd::default_gentle_workers(),
         };
 
         let mut transfer_job = job.clone();
@@ -329,9 +392,31 @@ impl JobScheduler {
                 }
             }
 
-            // Pre-check local disk space against rough uncompressed size
-            let (_, est_src_bytes) =
-                crate::engine::rcd::estimate_local_dir_bytes(&src_dir, use_smart_filters);
+            // Single-pass fast directory scan (used for both local space check AND zipping — no duplicate walk)
+            let scan_dir = src_dir.clone();
+            let scan_preset = filter_preset.clone();
+            let scan_res = tokio::task::spawn_blocking(move || {
+                crate::engine::rcd::scan_local_dir(&scan_dir, &scan_preset)
+            })
+            .await
+            .map_err(|e| format!("Scan task failed: {e}"))
+            .and_then(|r| r);
+
+            let (scanned_files, est_src_bytes) = match scan_res {
+                Ok(v) => v,
+                Err(err) => {
+                    self.abort_active_run(&job, &run_id, next_run.as_deref(), "failed", &err)
+                        .await;
+                    return;
+                }
+            };
+
+            if scanned_files.is_empty() {
+                self.finish_active_as_up_to_date(&job, &run_id, next_run.as_deref())
+                    .await;
+                return;
+            }
+
             if best_free > 0 && est_src_bytes > 0 && best_free < (est_src_bytes / 4).max(16 * 1024 * 1024) {
                 let err = format!(
                     "Not enough local disk space at '{}' to create temporary ZIP archive: source is {}, only {} free locally. Free local space or disable 'Zip folder before uploading'.",
@@ -356,16 +441,20 @@ impl JobScheduler {
                 }
             }
 
-            let level_label = if use_max_compression {
-                "Max Compression (Level 9)"
-            } else {
-                "Fast ZIP"
+            let level_label = match compression_level {
+                9 => "Max Level 9",
+                6 => "Balanced Level 6",
+                _ => "Fast Level 1",
             };
             self.emit_task_progress(TaskProgress {
                 task_id: task_id.clone(),
                 job_id: Some(job.id.clone()),
                 title: format!("Zipping: {} ({level_label})", job.name),
-                detail: "Scanning folder files...".into(),
+                detail: format!(
+                    "Found {} files ({}) — compressing...",
+                    scanned_files.len(),
+                    format_human_bytes(est_src_bytes)
+                ),
                 percent: Some(0.0),
                 active: true,
             })
@@ -376,13 +465,18 @@ impl JobScheduler {
             let prog_task_id = task_id.clone();
             let prog_job_id = job.id.clone();
             let prog_title = format!("Zipping: {} ({level_label})", job.name);
+            let zip_opts = crate::engine::rcd::ZipOptions {
+                filter_preset: filter_preset.clone(),
+                compression_level,
+                skip_incompressible,
+                max_workers,
+            };
 
             let zip_res = tokio::task::spawn_blocking(move || {
-                crate::engine::rcd::zip_directory_with_progress(
-                    &src_dir,
+                crate::engine::rcd::zip_files_with_progress(
+                    scanned_files,
                     &zip_dest_clone,
-                    use_smart_filters,
-                    use_max_compression,
+                    &zip_opts,
                     |done, total, rel| {
                         if let Some(ref h) = handle_opt {
                             let pct = if total > 0 {
@@ -544,7 +638,7 @@ impl JobScheduler {
                 }
             }
 
-            match self.daemon.estimate_transfer(&job, use_smart_filters).await {
+            match self.daemon.estimate_transfer(&job, &filter_preset).await {
                 Ok(est) => {
                     if !self.is_running(&job.id).await {
                         self.clear_task_progress(&task_id).await;
@@ -555,7 +649,7 @@ impl JobScheduler {
                         if is_local_src && est.listed == 0 && est.checks == 0 && Path::new(&norm_src).is_dir() {
                             let (local_files, _) = crate::engine::rcd::estimate_local_dir_bytes(
                                 Path::new(&norm_src),
-                                use_smart_filters,
+                                &filter_preset,
                             );
                             if local_files == 0 && cfg!(target_os = "android") {
                                 let err = format!(
@@ -654,7 +748,7 @@ impl JobScheduler {
             .daemon
             .start_job(
                 &transfer_job,
-                use_smart_filters,
+                &filter_preset,
                 override_bw,
                 override_dst_filename.as_deref(),
             )
@@ -930,6 +1024,7 @@ impl JobScheduler {
         let mut group_last_error: Option<String> = None;
         let mut group_fatal_error = false;
         let mut rpc_failures = 0u32;
+        let mut idle_at_100_ticks = 0u32;
 
         loop {
             tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -943,6 +1038,7 @@ impl JobScheduler {
             }
 
             if let Some(gs) = self.daemon.group_stats(&job_id).await {
+                let progressed = gs.bytes > last_bytes || gs.transfers > last_files;
                 last_bytes = gs.bytes;
                 last_files = gs.transfers;
                 if gs.speed > peak_speed {
@@ -957,6 +1053,11 @@ impl JobScheduler {
                 if gs.fatal_error {
                     group_fatal_error = true;
                 }
+                if progressed || gs.speed > 0.0 {
+                    idle_at_100_ticks = 0;
+                } else if last_bytes > 0 {
+                    idle_at_100_ticks += 1;
+                }
                 let mut map = self.active.lock().await;
                 if let Some(a) = map.get_mut(&job_id) {
                     a.peak_speed_bps = peak_speed;
@@ -966,10 +1067,17 @@ impl JobScheduler {
             match self.daemon.job_status(rcd_job_id).await {
                 Ok(status) => {
                     rpc_failures = 0;
-                    let finished = status
+                    let mut finished = status
                         .get("finished")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    // Guard against Android/mobile 100% stall where rclone already finished the job
+                    // and removed it from runningIds but status polling lagged behind
+                    if !finished && idle_at_100_ticks >= 20 {
+                        if self.daemon.is_rcd_job_still_running(rcd_job_id).await == Some(false) {
+                            finished = true;
+                        }
+                    }
                     if finished {
                         // Do one final group_stats check to catch any last-second file errors
                         if let Some(gs) = self.daemon.group_stats(&job_id).await {
@@ -1115,8 +1223,14 @@ impl JobScheduler {
                                 .await;
                             }
 
-                            // Optional Plugin: Auto Post-Sync Checksum Audit
-                            if self.plugins.is_enabled("post-sync-verify").await {
+                            // Optional Plugin: Auto Post-Sync Checksum Audit (respects auto_post_verify setting)
+                            let auto_verify = self
+                                .plugins
+                                .get_setting("transfer-safety-suite", "auto_post_verify")
+                                .await
+                                .map(|v| v != "false")
+                                .unwrap_or(true);
+                            if auto_verify && self.plugins.is_enabled("post-sync-verify").await {
                                 let sched = Arc::clone(&self);
                                 let verify_job = job.clone();
                                 tokio::spawn(async move {
@@ -1166,7 +1280,52 @@ impl JobScheduler {
                         return;
                     }
                 }
-                Err(_) => {
+                Err(rpc_err) => {
+                    // If rclone already expired the finished job ID after bytes transferred, treat as completed
+                    if rpc_err.to_lowercase().contains("job not found") && last_bytes > 0 && group_errors == 0 && !group_fatal_error {
+                        let removed = {
+                            let mut map = self.active.lock().await;
+                            map.remove(&job_id)
+                        };
+                        if let Some(zp) = removed.as_ref().and_then(|a| a.temp_zip_path.as_ref()) {
+                            let _ = std::fs::remove_file(zp);
+                        }
+                        let duration_ms = removed
+                            .map(|a| a.started_at.elapsed().as_millis() as u64)
+                            .unwrap_or(0);
+                        let avg_speed = if duration_ms > 0 {
+                            (last_bytes as f64) / (duration_ms as f64 / 1000.0)
+                        } else {
+                            0.0
+                        };
+                        let _ = self.db.finish_run(
+                            &run_id,
+                            "success",
+                            last_bytes,
+                            last_files.max(1),
+                            avg_speed,
+                            peak_speed,
+                            duration_ms,
+                            None,
+                        );
+                        let next_run = if job.enabled {
+                            compute_next_run(&schedule_cron)
+                        } else {
+                            None
+                        };
+                        let _ = self.db.record_job_outcome(
+                            &job_id,
+                            "success",
+                            None,
+                            next_run.as_deref(),
+                            None,
+                            true,
+                            false,
+                        );
+                        self.emit_jobs_updated().await;
+                        return;
+                    }
+
                     rpc_failures += 1;
                     // Tolerate transient daemon/RPC hiccups before declaring failure
                     if rpc_failures == 2 {
@@ -1279,8 +1438,15 @@ impl JobScheduler {
         )
         .await;
 
-        // Optional Plugin: Failure & Stale-Job Watchdog escalates repeated failures
-        if consecutive_failures >= 2 && self.plugins.is_enabled("stale-job-watchdog").await {
+        // Optional Plugin: Failure & Stale-Job Watchdog escalates repeated failures (respects failure_threshold setting)
+        let threshold: u32 = self
+            .plugins
+            .get_setting("alerts-watchdog", "failure_threshold")
+            .await
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+            .clamp(1, 5);
+        if consecutive_failures >= threshold && self.plugins.is_enabled("stale-job-watchdog").await {
             let alert = format!(
                 "{} has failed {} times in a row. Last error: {}",
                 job.name, consecutive_failures, err_text
@@ -1302,8 +1468,24 @@ impl JobScheduler {
         }
     }
 
-    /// Background tick called every 5s to check due scheduled jobs.
+    /// Background tick to check due scheduled jobs.
+    /// Respects metered/cellular network and low-battery guards on mobile to protect battery & data quotas.
     pub async fn tick_scheduled_jobs(self: &Arc<Self>) {
+        let settings = self.db.get_settings().unwrap_or_default();
+        {
+            let power = self.power_state.read().await;
+            if settings.pause_on_metered && power.metered {
+                return;
+            }
+            if !power.charging {
+                if let Some(pct) = power.battery_pct {
+                    if pct < 15 {
+                        return;
+                    }
+                }
+            }
+        }
+
         let jobs = match self.db.list_jobs() {
             Ok(j) => j,
             Err(_) => return,

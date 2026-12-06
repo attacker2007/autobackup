@@ -287,7 +287,35 @@ function AppShell({
       })
       .catch(() => {});
 
+    const syncAndroidPowerState = () => {
+      const bridge = (
+        window as unknown as { AndroidBridge?: { getDevicePowerState?: () => string } }
+      ).AndroidBridge;
+      if (!bridge?.getDevicePowerState) return;
+      try {
+        const parsed = JSON.parse(bridge.getDevicePowerState()) as {
+          metered?: boolean;
+          batteryPct?: number;
+          charging?: boolean;
+        };
+        api
+          .updateDevicePowerState(
+            Boolean(parsed.metered),
+            typeof parsed.batteryPct === "number" ? parsed.batteryPct : null,
+            Boolean(parsed.charging)
+          )
+          .catch(() => {});
+      } catch {
+        // Ignore bridge parse errors
+      }
+    };
+    syncAndroidPowerState();
+    const powerTimer = window.setInterval(syncAndroidPowerState, 60_000);
+    window.addEventListener("online", syncAndroidPowerState);
+
     return () => {
+      window.clearInterval(powerTimer);
+      window.removeEventListener("online", syncAndroidPowerState);
       window.removeEventListener("autobackup:report-issue", onReportIssue);
       unlistenStats?.();
       unlistenJobs?.();
@@ -327,6 +355,15 @@ function AppShell({
   const handleTogglePlugin = async (id: string, enabled: boolean) => {
     await api.togglePlugin(id, enabled);
     await refreshPlugins();
+  };
+
+  const handleUpdatePluginSettings = async (
+    id: string,
+    pluginSettings: Record<string, string>
+  ) => {
+    await api.updatePluginSettings(id, pluginSettings);
+    await refreshPlugins();
+    notify(t.settings.pluginSettingsSaved);
   };
 
   const handleInstallCatalogPlugin = async (id: string) => {
@@ -644,6 +681,7 @@ function AppShell({
             analytics={analytics}
             runs={runs}
             loading={loading}
+            enabledPlugins={enabledPlugins}
             onRefresh={refreshAnalytics}
           />
         )}
@@ -658,6 +696,7 @@ function AppShell({
             onSaveSettings={handleSaveSettings}
             onRestartDaemon={handleRestartDaemon}
             onTogglePlugin={handleTogglePlugin}
+            onUpdatePluginSettings={handleUpdatePluginSettings}
             onInstallCatalogPlugin={handleInstallCatalogPlugin}
             onInstallPluginFromUrl={handleInstallPluginFromUrl}
             onInstallPluginFromFile={handleInstallPluginFromFile}

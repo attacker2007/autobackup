@@ -1,6 +1,7 @@
 use crate::models::{CatalogPlugin, PluginManifest};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,6 +113,7 @@ impl PluginHost {
                         enabled: legacy.enabled,
                         entry: None,
                         webhook_url: None,
+                        settings: HashMap::new(),
                     };
                     let _ = self.save_manifest(&migrated);
                 }
@@ -133,8 +135,8 @@ impl PluginHost {
             (
                 "device-sync-hub",
                 "Multi-Device Sync & Nearby Pairing",
-                "2.0.0",
-                "Pair Desktop & Android via camera QR scanning, LocalSend-style nearby LAN auto-discovery, or encrypted cloud config sync.",
+                "2.1.0",
+                "Real-time LAN device linking: sync services, settings, plugins & webhooks, transfer files directly between devices, and view live multi-device stats.",
                 "Connectivity",
                 &["on_remote_added"],
             ),
@@ -149,16 +151,16 @@ impl PluginHost {
             (
                 "storage-saver",
                 "Ultra-Compact Archiver & Retention",
-                "2.0.0",
-                "Compresses local folders to minimum size (maximum Deflate level-9 compression) to save cloud storage, plus versioned snapshot retention.",
+                "2.1.0",
+                "Streaming low-RAM ZIP archiver with Smart Store for media, configurable compression level (Fast / Balanced / Max), gentle multi-core CPU profile, and snapshot retention.",
                 "Storage",
                 &["on_job_start", "on_job_complete"],
             ),
             (
                 "smart-optimizer",
                 "Smart Filters & Off-Peak Optimizer",
-                "2.0.0",
-                "Skips OS junk and build caches (node_modules, .DS_Store, Thumbs.db, *.tmp) and caps daytime bandwidth (09:00–18:00) for zero lag.",
+                "2.1.0",
+                "Skips OS junk and heavy dev caches (node_modules, .next, __pycache__, .venv, target/debug) and caps daytime bandwidth (09:00–18:00) for zero lag.",
                 "Performance",
                 &["on_job_start"],
             ),
@@ -219,6 +221,7 @@ impl PluginHost {
                     hooks: hooks.iter().map(|h| (*h).into()).collect(),
                     installed: existing.is_some(),
                     enabled: existing.map(|p| p.enabled).unwrap_or(false),
+                    settings: existing.map(|p| p.settings.clone()).unwrap_or_default(),
                 }
             })
             .collect()
@@ -241,6 +244,7 @@ impl PluginHost {
             enabled: true,
             entry: None,
             webhook_url: None,
+            settings: HashMap::new(),
         };
         self.save_manifest(&manifest)?;
         self.reload().await?;
@@ -330,6 +334,7 @@ impl PluginHost {
             enabled: true,
             entry: None,
             webhook_url: Some(clean_url.to_string()),
+            settings: HashMap::new(),
         };
 
         let dir = self.plugins_dir.join(&id);
@@ -367,6 +372,33 @@ impl PluginHost {
                 let _ = std::fs::write(&manifest_path, json);
             }
         }
+        Ok(updated)
+    }
+
+    pub async fn get_setting(&self, plugin_id: &str, key: &str) -> Option<String> {
+        let guard = self.manifests.read().await;
+        guard
+            .iter()
+            .find(|p| p.id == plugin_id && p.enabled)
+            .and_then(|p| p.settings.get(key))
+            .cloned()
+    }
+
+    pub async fn update_settings(
+        &self,
+        plugin_id: &str,
+        settings: HashMap<String, String>,
+    ) -> Result<PluginManifest, String> {
+        let mut guard = self.manifests.write().await;
+        let plugin = guard
+            .iter_mut()
+            .find(|p| p.id == plugin_id)
+            .ok_or_else(|| format!("Plugin not found: {plugin_id}"))?;
+        plugin.settings = settings;
+        let updated = plugin.clone();
+        drop(guard);
+
+        self.save_manifest(&updated)?;
         Ok(updated)
     }
 

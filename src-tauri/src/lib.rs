@@ -124,14 +124,15 @@ pub fn run() {
                     }
                 }
 
-                // 1. Background Scheduler Loop (5s tick for precise scheduled runs)
+                // 1. Background Scheduler Loop (5s on desktop; 30s on Android to preserve battery)
                 let sched_loop = Arc::clone(&scheduler_bg);
                 let daemon_watch = Arc::clone(&daemon_bg);
                 tokio::spawn(async move {
+                    let tick_secs = if cfg!(target_os = "android") { 30 } else { 5 };
                     loop {
                         let _ = daemon_watch.ensure_running().await;
                         sched_loop.tick_scheduled_jobs().await;
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::time::sleep(Duration::from_secs(tick_secs)).await;
                     }
                 });
 
@@ -161,7 +162,8 @@ pub fn run() {
                         let is_busy = !active_ids.is_empty();
                         let stats = daemon_stats.live_stats(active_ids).await;
                         let _ = stats_handle.emit("stats:live", &stats);
-                        let sleep_ms = if is_busy { 1000 } else { 8000 };
+                        let idle_ms = if cfg!(target_os = "android") { 15000 } else { 8000 };
+                        let sleep_ms = if is_busy { 1000 } else { idle_ms };
                         tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                     }
                 });
@@ -309,6 +311,10 @@ pub fn run() {
             commands::stop_nearby_share,
             commands::discover_nearby_devices,
             commands::import_from_nearby_device,
+            commands::sync_full_from_nearby_device,
+            commands::send_file_to_nearby_device,
+            commands::get_nearby_peer_stats,
+            commands::update_device_power_state,
             commands::sync_services_push,
             commands::sync_services_pull,
             commands::import_rclone_config,
@@ -318,6 +324,7 @@ pub fn run() {
             commands::save_settings,
             commands::list_plugins,
             commands::toggle_plugin,
+            commands::update_plugin_settings,
             commands::get_plugins_dir,
             commands::create_webhook_plugin,
             commands::test_webhook_plugin,

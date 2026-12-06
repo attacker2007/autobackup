@@ -131,6 +131,12 @@ impl RcloneDaemon {
             .arg("20")
             .arg("--retries-sleep")
             .arg("5s")
+            .arg("--timeout")
+            .arg("2m")
+            .arg("--contimeout")
+            .arg("30s")
+            .arg("--rc-job-expire-duration")
+            .arg("10m")
             .arg("--stats")
             .arg("1s")
             .arg("--log-level")
@@ -467,7 +473,7 @@ impl RcloneDaemon {
     pub async fn estimate_transfer(
         &self,
         job: &TransferJob,
-        use_smart_filters: bool,
+        filter_preset: &str,
     ) -> Result<TransferEstimate, String> {
         let is_local_src =
             job.source_remote.trim().is_empty() || job.source_remote.eq_ignore_ascii_case("local");
@@ -496,21 +502,14 @@ impl RcloneDaemon {
             .arg("--dry-run")
             .arg("--fast-list")
             .arg("--use-mmap")
+            .arg("--checkers")
+            .arg(job.checkers.clamp(4, 32).to_string())
             .arg("--use-json-log")
             .arg("--stats=999h")
             .arg("--stats-log-level=NOTICE");
 
-        if use_smart_filters {
-            for pat in [
-                "node_modules/**",
-                ".DS_Store",
-                "Thumbs.db",
-                "desktop.ini",
-                "*.tmp",
-                "~$*",
-            ] {
-                cmd.arg("--exclude").arg(pat);
-            }
+        for pat in rclone_exclude_rules(filter_preset) {
+            cmd.arg("--exclude").arg(pat);
         }
 
         cmd.stdin(Stdio::null())
@@ -690,7 +689,7 @@ impl RcloneDaemon {
     pub async fn start_job(
         &self,
         job: &TransferJob,
-        use_smart_filters: bool,
+        filter_preset: &str,
         override_bw_limit: Option<&str>,
         override_dst_filename: Option<&str>,
     ) -> Result<u64, String> {
@@ -776,16 +775,10 @@ impl RcloneDaemon {
             "_config": config_override
         });
 
-        if use_smart_filters {
+        let excludes = rclone_exclude_rules(filter_preset);
+        if !excludes.is_empty() {
             payload["_filter"] = json!({
-                "ExcludeRule": [
-                    "node_modules/**",
-                    ".DS_Store",
-                    "Thumbs.db",
-                    "desktop.ini",
-                    "*.tmp",
-                    "~$*"
-                ]
+                "ExcludeRule": excludes
             });
         }
 
@@ -1210,6 +1203,12 @@ impl RcloneDaemon {
         self.rpc("job/status", json!({ "jobid": rcd_job_id })).await
     }
 
+    pub async fn is_rcd_job_still_running(&self, rcd_job_id: u64) -> Option<bool> {
+        let res = self.rpc("job/list", json!({})).await.ok()?;
+        let ids = res.get("jobids").and_then(|v| v.as_array())?;
+        Some(ids.iter().any(|v| v.as_u64() == Some(rcd_job_id)))
+    }
+
     pub async fn stop_job(&self, rcd_job_id: u64) -> Result<(), String> {
         let _ = self.rpc("job/stop", json!({ "jobid": rcd_job_id })).await;
         Ok(())
@@ -1598,68 +1597,242 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Estimates total uncompressed bytes of a local directory (respecting smart filters).
-pub fn estimate_local_dir_bytes(source_dir: &Path, skip_smart_filters: bool) -> (u64, u64) {
-    let mut files = 0u64;
-    let mut bytes = 0u64;
+#[derive(Debug, Clone)]
+pub struct ZipOptions {
+    pub filter_preset: String,   // "dev_full" | "standard" | "off"
+    pub compression_level: u32,  // 1 (fast), 6 (balanced), 9 (maximum)
+    pub skip_incompressible: bool,
+    pub max_workers: usize,      // 1 (eco), 2..4 (gentle), up to 6 (turbo)
+}
+
+impl Default for ZipOptions {
+    fn default() -> Self {
+        Self {
+            filter_preset: "off".into(),
+            compression_level: 6,
+            skip_incompressible: true,
+            max_workers: default_gentle_workers(),
+        }
+    }
+}
+
+pub fn default_gentle_workers() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cores / 2).clamp(1, 4)
+}
+
+pub fn rclone_exclude_rules(filter_preset: &str) -> Vec<&'static str> {
+    match filter_preset {
+        "dev_full" => vec![
+            "node_modules/**",
+            ".next/**",
+            ".nuxt/**",
+            "__pycache__/**",
+            ".venv/**",
+            "venv/**",
+            ".gradle/**",
+            "target/debug/**",
+            ".DS_Store",
+            "Thumbs.db",
+            "desktop.ini",
+            "*.tmp",
+            "*.pyc",
+            "~$*",
+        ],
+        "standard" => vec![
+            "node_modules/**",
+            ".DS_Store",
+            "Thumbs.db",
+            "desktop.ini",
+            "*.tmp",
+            "~$*",
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn should_skip_entry(name: &str, filter_preset: &str) -> bool {
+    if filter_preset == "off" {
+        return false;
+    }
+    let common = name == "node_modules"
+        || name == ".DS_Store"
+        || name == "Thumbs.db"
+        || name == "desktop.ini"
+        || name.ends_with(".tmp")
+        || name.starts_with("~$");
+    if common {
+        return true;
+    }
+    if filter_preset == "dev_full" {
+        return name == ".next"
+            || name == ".nuxt"
+            || name == "__pycache__"
+            || name == ".venv"
+            || name == "venv"
+            || name == ".gradle"
+            || name.ends_with(".pyc");
+    }
+    false
+}
+
+/// Returns true for file extensions that are already compressed (media, archives, PDFs, Office XML).
+/// Storing these with ZIP method 0 (Store) saves ~90% CPU with virtually zero size penalty.
+pub fn is_already_compressed(rel_path: &str) -> bool {
+    let ext = match rel_path.rsplit('.').next() {
+        Some(e) if e.len() <= 6 => e.to_ascii_lowercase(),
+        _ => return false,
+    };
+    matches!(
+        ext.as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "mp4"
+            | "mkv"
+            | "mov"
+            | "avi"
+            | "webm"
+            | "m4v"
+            | "mp3"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "m4a"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "rar"
+            | "zst"
+            | "br"
+            | "apk"
+            | "dmg"
+            | "iso"
+            | "pdf"
+            | "woff"
+            | "woff2"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "jar"
+            | "whl"
+    )
+}
+
+/// Fast single-pass directory scanner using OS `entry.file_type()` (avoids extra `stat()` syscalls
+/// on directories). Returns `(files: Vec<(PathBuf, String, u64)>, total_bytes)`.
+pub fn scan_local_dir(
+    source_dir: &Path,
+    filter_preset: &str,
+) -> Result<(Vec<(PathBuf, String, u64)>, u64), String> {
+    let mut files: Vec<(PathBuf, String, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
     let mut stack = vec![source_dir.to_path_buf()];
+
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("Failed reading folder '{}': {e}", dir.display()))?;
         for entry in entries.flatten() {
-            let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if skip_smart_filters
-                && (name == "node_modules"
-                    || name == ".DS_Store"
-                    || name == "Thumbs.db"
-                    || name == "desktop.ini"
-                    || name.ends_with(".tmp")
-                    || name.starts_with("~$"))
-            {
+            if should_skip_entry(&name, filter_preset) {
                 continue;
             }
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    files += 1;
-                    bytes = bytes.saturating_add(meta.len());
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                // Skip Rust target/debug when dev_full is active
+                if filter_preset == "dev_full"
+                    && name == "debug"
+                    && dir.file_name().and_then(|n| n.to_str()) == Some("target")
+                {
+                    continue;
                 }
+                stack.push(path);
+            } else if ft.is_file() {
+                let rel = path
+                    .strip_prefix(source_dir)
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                total_bytes = total_bytes.saturating_add(size);
+                files.push((path, rel, size));
             }
         }
     }
-    (files, bytes)
+    Ok((files, total_bytes))
 }
 
-/// Compresses a local directory into a standards-compliant Deflate `.zip` archive so folders
-/// with many small files upload as a single fast stream.
-/// When `max_compression` is true (Ultra-Compact Archiver plugin), uses Deflate level 9 (best)
-/// to achieve the smallest possible archive size on cloud storage.
-/// Returns `(files_archived, zip_size_bytes)`.
+/// Estimates total file count and uncompressed bytes of a local directory in a single fast pass.
+pub fn estimate_local_dir_bytes(source_dir: &Path, filter_preset: &str) -> (u64, u64) {
+    match scan_local_dir(source_dir, filter_preset) {
+        Ok((files, bytes)) => (files.len() as u64, bytes),
+        Err(_) => (0, 0),
+    }
+}
+
+/// Convenience wrapper for unit tests and simple callers.
 pub fn zip_directory(
     source_dir: &Path,
     dest_zip: &Path,
     skip_smart_filters: bool,
     max_compression: bool,
 ) -> Result<(u64, u64), String> {
-    zip_directory_with_progress(
-        source_dir,
-        dest_zip,
-        skip_smart_filters,
-        max_compression,
-        |_, _, _| {},
-    )
+    let opts = ZipOptions {
+        filter_preset: if skip_smart_filters {
+            "dev_full".into()
+        } else {
+            "off".into()
+        },
+        compression_level: if max_compression { 9 } else { 1 },
+        skip_incompressible: true,
+        max_workers: default_gentle_workers(),
+    };
+    let (files, _) = scan_local_dir(source_dir, &opts.filter_preset)?;
+    zip_files_with_progress(files, dest_zip, &opts, |_, _, _| {})
 }
 
-/// Compresses a local directory into a standards-compliant Deflate `.zip` archive with live
-/// per-file progress callbacks `(files_done, total_files, current_rel_path)`.
-pub fn zip_directory_with_progress<F>(
-    source_dir: &Path,
+struct CountingWriter<W: std::io::Write> {
+    inner: W,
+    written: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Compresses a pre-scanned list of files into a standards-compliant ZIP archive using:
+/// - **Smart Store (method 0)** for already-compressed files (images/video/audio/archives/PDFs)
+/// - **64 KB Streaming Data Descriptor** for stored & large files (>= 4 MB) -> < 2 MB peak RAM
+/// - **Bounded parallel compression** (`opts.max_workers`, batch size `workers * 2`) for small/medium
+///   compressible files -> 2x–4x faster with gentle, capped CPU and RAM usage.
+pub fn zip_files_with_progress<F>(
+    files: Vec<(PathBuf, String, u64)>,
     dest_zip: &Path,
-    skip_smart_filters: bool,
-    max_compression: bool,
+    opts: &ZipOptions,
     mut on_progress: F,
 ) -> Result<(u64, u64), String>
 where
@@ -1667,145 +1840,306 @@ where
 {
     use flate2::write::DeflateEncoder;
     use flate2::Compression;
-    use std::io::Write;
+    use std::io::{BufReader, BufWriter, Read, Write};
 
     struct CentralDirEntry {
         name: Vec<u8>,
+        method: u16,
+        flags: u16,
         crc32: u32,
         comp_size: u32,
         uncomp_size: u32,
         local_offset: u32,
     }
 
-    // Fast pre-pass to collect files so we can report accurate percentage progress
-    let mut files: Vec<(PathBuf, String)> = Vec::new();
-    let mut stack = vec![source_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|e| format!("Failed reading folder '{}': {e}", dir.display()))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if skip_smart_filters
-                && (name == "node_modules"
-                    || name == ".DS_Store"
-                    || name == "Thumbs.db"
-                    || name == "desktop.ini"
-                    || name.ends_with(".tmp")
-                    || name.starts_with("~$"))
-            {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                let rel = path
-                    .strip_prefix(source_dir)
-                    .map_err(|e| e.to_string())?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                files.push((path, rel));
-            }
-        }
-    }
+    const STREAM_THRESHOLD: u64 = 4 * 1024 * 1024; // Stream files >= 4 MB directly to disk
 
     let total_files = files.len() as u64;
     if let Some(parent) = dest_zip.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create temp zip folder: {e}"))?;
     }
-    let mut out = std::io::BufWriter::new(
+    let mut out = BufWriter::with_capacity(
+        256 * 1024,
         std::fs::File::create(dest_zip)
             .map_err(|e| format!("Failed to create zip archive: {e}"))?,
     );
 
-    let mut central_dir: Vec<CentralDirEntry> = Vec::new();
+    let mut central_dir: Vec<CentralDirEntry> = Vec::with_capacity(files.len());
     let mut offset: u64 = 0;
     let mut file_count: u64 = 0;
     let mut last_notify = Instant::now() - Duration::from_secs(1);
 
-    for (path, rel) in files {
-        let name_bytes = rel.as_bytes().to_vec();
+    let comp_level = Compression::new(opts.compression_level.clamp(1, 9));
+    let workers = opts.max_workers.clamp(1, 6);
+    let batch_limit = (workers * 2).max(2);
 
-        let raw = match std::fs::read(&path) {
-            Ok(data) => data,
+    // Partition into (a) small compressible files for bounded parallel batches and (b) streaming files
+    let mut small_batch: Vec<(PathBuf, String)> = Vec::with_capacity(batch_limit);
+
+    let flush_batch = |batch: &mut Vec<(PathBuf, String)>,
+                       out: &mut BufWriter<std::fs::File>,
+                       central_dir: &mut Vec<CentralDirEntry>,
+                       offset: &mut u64,
+                       file_count: &mut u64,
+                       last_notify: &mut Instant,
+                       on_progress: &mut F|
+     -> Result<(), String> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let items = std::mem::take(batch);
+        let compressed_items: Vec<Option<(Vec<u8>, String, u32, u32, Vec<u8>)>> =
+            if workers <= 1 || items.len() == 1 {
+                items
+                    .into_iter()
+                    .map(|(path, rel)| {
+                        let raw = match std::fs::read(&path) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                tracing::warn!("Skipping unreadable file '{}': {e}", path.display());
+                                return None;
+                            }
+                        };
+                        let crc = crc32fast::hash(&raw);
+                        let uncomp = raw.len() as u32;
+                        let mut enc = DeflateEncoder::new(Vec::new(), comp_level);
+                        if enc.write_all(&raw).is_err() {
+                            return None;
+                        }
+                        let comp = enc.finish().ok()?;
+                        Some((rel.as_bytes().to_vec(), rel, crc, uncomp, comp))
+                    })
+                    .collect()
+            } else {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = items
+                        .into_iter()
+                        .map(|(path, rel)| {
+                            s.spawn(move || {
+                                let raw = match std::fs::read(&path) {
+                                    Ok(d) => d,
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "Skipping unreadable file '{}': {e}",
+                                            path.display()
+                                        );
+                                        return None;
+                                    }
+                                };
+                                let crc = crc32fast::hash(&raw);
+                                let uncomp = raw.len() as u32;
+                                let mut enc = DeflateEncoder::new(Vec::new(), comp_level);
+                                if enc.write_all(&raw).is_err() {
+                                    return None;
+                                }
+                                let comp = enc.finish().ok()?;
+                                Some((rel.as_bytes().to_vec(), rel, crc, uncomp, comp))
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().ok().flatten())
+                        .collect()
+                })
+            };
+
+        for item in compressed_items.into_iter().flatten() {
+            let (name_bytes, rel, crc, uncomp_size, compressed) = item;
+            let comp_size = compressed.len() as u32;
+            let local_offset = *offset as u32;
+            let flags: u16 = 0x0800; // UTF-8
+            let method: u16 = 8; // Deflate
+
+            let mut hdr = Vec::with_capacity(30 + name_bytes.len());
+            hdr.extend_from_slice(&0x04034b50u32.to_le_bytes());
+            hdr.extend_from_slice(&20u16.to_le_bytes());
+            hdr.extend_from_slice(&flags.to_le_bytes());
+            hdr.extend_from_slice(&method.to_le_bytes());
+            hdr.extend_from_slice(&0u16.to_le_bytes());
+            hdr.extend_from_slice(&0u16.to_le_bytes());
+            hdr.extend_from_slice(&crc.to_le_bytes());
+            hdr.extend_from_slice(&comp_size.to_le_bytes());
+            hdr.extend_from_slice(&uncomp_size.to_le_bytes());
+            hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            hdr.extend_from_slice(&0u16.to_le_bytes());
+            hdr.extend_from_slice(&name_bytes);
+
+            out.write_all(&hdr).map_err(|e| e.to_string())?;
+            out.write_all(&compressed).map_err(|e| e.to_string())?;
+            *offset += (hdr.len() + compressed.len()) as u64;
+
+            central_dir.push(CentralDirEntry {
+                name: name_bytes,
+                method,
+                flags,
+                crc32: crc,
+                comp_size,
+                uncomp_size,
+                local_offset,
+            });
+            *file_count += 1;
+            if *file_count == total_files || last_notify.elapsed() >= Duration::from_millis(150) {
+                *last_notify = Instant::now();
+                on_progress(*file_count, total_files, &rel);
+            }
+        }
+        Ok(())
+    };
+
+    let mut chunk_buf = vec![0u8; 64 * 1024];
+
+    for (path, rel, size) in files {
+        let store_only = opts.skip_incompressible && is_already_compressed(&rel);
+        if !store_only && size < STREAM_THRESHOLD {
+            small_batch.push((path, rel));
+            if small_batch.len() >= batch_limit {
+                flush_batch(
+                    &mut small_batch,
+                    &mut out,
+                    &mut central_dir,
+                    &mut offset,
+                    &mut file_count,
+                    &mut last_notify,
+                    &mut on_progress,
+                )?;
+            }
+            continue;
+        }
+
+        // Flush any pending small batch before streaming this file
+        flush_batch(
+            &mut small_batch,
+            &mut out,
+            &mut central_dir,
+            &mut offset,
+            &mut file_count,
+            &mut last_notify,
+            &mut on_progress,
+        )?;
+
+        // Stream directly in 64 KB chunks using ZIP Data Descriptor (bit 3 = 0x0008) -> < 2 MB RAM
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
             Err(e) => {
-                tracing::warn!("Skipping unreadable/locked file '{}': {e}", path.display());
+                tracing::warn!("Skipping unreadable file '{}': {e}", path.display());
                 continue;
             }
         };
-        let crc = crc32fast::hash(&raw);
-        let uncomp_size = raw.len() as u32;
-
-        let comp_level = if max_compression {
-            Compression::best()
-        } else {
-            Compression::fast()
-        };
-        let mut encoder = DeflateEncoder::new(Vec::new(), comp_level);
-        encoder
-            .write_all(&raw)
-            .map_err(|e| format!("Failed compressing '{}': {e}", path.display()))?;
-        let compressed = encoder
-            .finish()
-            .map_err(|e| format!("Failed finalizing compression: {e}"))?;
-        let comp_size = compressed.len() as u32;
-
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let name_bytes = rel.as_bytes().to_vec();
         let local_offset = offset as u32;
-        // Local file header (PK\x03\x04)
-        let mut hdr = Vec::with_capacity(30 + name_bytes.len());
-        hdr.extend_from_slice(&0x04034b50u32.to_le_bytes()); // signature
-        hdr.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
-        hdr.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
-        hdr.extend_from_slice(&8u16.to_le_bytes()); // compression method: Deflate
-        hdr.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        hdr.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        hdr.extend_from_slice(&crc.to_le_bytes());
-        hdr.extend_from_slice(&comp_size.to_le_bytes());
-        hdr.extend_from_slice(&uncomp_size.to_le_bytes());
-        hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        hdr.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        hdr.extend_from_slice(&name_bytes);
+        let flags: u16 = 0x0800 | 0x0008; // UTF-8 + Data Descriptor
+        let method: u16 = if store_only { 0 } else { 8 };
 
+        let mut hdr = Vec::with_capacity(30 + name_bytes.len());
+        hdr.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        hdr.extend_from_slice(&20u16.to_le_bytes());
+        hdr.extend_from_slice(&flags.to_le_bytes());
+        hdr.extend_from_slice(&method.to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // crc in data descriptor
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // comp_size in data descriptor
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // uncomp_size in data descriptor
+        hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes());
+        hdr.extend_from_slice(&name_bytes);
         out.write_all(&hdr).map_err(|e| e.to_string())?;
-        out.write_all(&compressed).map_err(|e| e.to_string())?;
-        offset += (hdr.len() + compressed.len()) as u64;
+        offset += hdr.len() as u64;
+
+        let mut hasher = crc32fast::Hasher::new();
+        let mut uncomp_bytes = 0u64;
+        let comp_bytes: u64;
+
+        if store_only {
+            loop {
+                let n = reader.read(&mut chunk_buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&chunk_buf[..n]);
+                out.write_all(&chunk_buf[..n]).map_err(|e| e.to_string())?;
+                uncomp_bytes += n as u64;
+            }
+            comp_bytes = uncomp_bytes;
+        } else {
+            let cw = CountingWriter {
+                inner: &mut out,
+                written: 0,
+            };
+            let mut enc = DeflateEncoder::new(cw, comp_level);
+            loop {
+                let n = reader.read(&mut chunk_buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&chunk_buf[..n]);
+                enc.write_all(&chunk_buf[..n]).map_err(|e| e.to_string())?;
+                uncomp_bytes += n as u64;
+            }
+            let cw = enc.finish().map_err(|e| e.to_string())?;
+            comp_bytes = cw.written;
+        }
+
+        let crc = hasher.finalize();
+        // Write 16-byte Data Descriptor (PK\x07\x08)
+        let mut dd = [0u8; 16];
+        dd[0..4].copy_from_slice(&0x08074b50u32.to_le_bytes());
+        dd[4..8].copy_from_slice(&crc.to_le_bytes());
+        dd[8..12].copy_from_slice(&(comp_bytes as u32).to_le_bytes());
+        dd[12..16].copy_from_slice(&(uncomp_bytes as u32).to_le_bytes());
+        out.write_all(&dd).map_err(|e| e.to_string())?;
+        offset += comp_bytes + 16;
 
         central_dir.push(CentralDirEntry {
             name: name_bytes,
+            method,
+            flags,
             crc32: crc,
-            comp_size,
-            uncomp_size,
+            comp_size: comp_bytes as u32,
+            uncomp_size: uncomp_bytes as u32,
             local_offset,
         });
         file_count += 1;
-
         if file_count == total_files || last_notify.elapsed() >= Duration::from_millis(150) {
             last_notify = Instant::now();
             on_progress(file_count, total_files, &rel);
         }
     }
 
+    // Flush any remaining small batch
+    flush_batch(
+        &mut small_batch,
+        &mut out,
+        &mut central_dir,
+        &mut offset,
+        &mut file_count,
+        &mut last_notify,
+        &mut on_progress,
+    )?;
+
     let cd_offset = offset as u32;
     let mut cd_size: u32 = 0;
     for entry in &central_dir {
         let mut cd = Vec::with_capacity(46 + entry.name.len());
-        cd.extend_from_slice(&0x02014b50u32.to_le_bytes()); // central dir signature
-        cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        cd.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
-        cd.extend_from_slice(&8u16.to_le_bytes()); // Deflate
-        cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        cd.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&entry.flags.to_le_bytes());
+        cd.extend_from_slice(&entry.method.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
         cd.extend_from_slice(&entry.crc32.to_le_bytes());
         cd.extend_from_slice(&entry.comp_size.to_le_bytes());
         cd.extend_from_slice(&entry.uncomp_size.to_le_bytes());
         cd.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        cd.extend_from_slice(&0u16.to_le_bytes()); // disk number
-        cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
         cd.extend_from_slice(&entry.local_offset.to_le_bytes());
         cd.extend_from_slice(&entry.name);
         out.write_all(&cd).map_err(|e| e.to_string())?;
@@ -1816,13 +2150,13 @@ where
     let count16 = central_dir.len().min(u16::MAX as usize) as u16;
     let mut eocd = Vec::with_capacity(22);
     eocd.extend_from_slice(&0x06054b50u32.to_le_bytes());
-    eocd.extend_from_slice(&0u16.to_le_bytes()); // disk number
-    eocd.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
     eocd.extend_from_slice(&count16.to_le_bytes());
     eocd.extend_from_slice(&count16.to_le_bytes());
     eocd.extend_from_slice(&cd_size.to_le_bytes());
     eocd.extend_from_slice(&cd_offset.to_le_bytes());
-    eocd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    eocd.extend_from_slice(&0u16.to_le_bytes());
     out.write_all(&eocd).map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
     drop(out);

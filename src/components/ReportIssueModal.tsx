@@ -57,10 +57,17 @@ export function ReportIssueModal({
         labels: "bug",
       });
       const url = `${GITHUB_ISSUES_NEW}?${params.toString()}`;
-      try {
-        await api.openExternalUrl(url);
-      } catch {
-        window.open(url, "_blank", "noopener,noreferrer");
+      const bridge = (
+        window as unknown as { AndroidBridge?: { openExternalUrl?: (u: string) => boolean } }
+      ).AndroidBridge;
+      if (bridge?.openExternalUrl?.(url)) {
+        // Opened in Android GitHub app or default browser
+      } else {
+        try {
+          await api.openExternalUrl(url);
+        } catch {
+          window.open(url, "_blank", "noopener,noreferrer");
+        }
       }
       onNotify(t.issue.openedGithub);
       onClose();

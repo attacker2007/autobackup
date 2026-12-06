@@ -1,18 +1,20 @@
 use crate::db::Database;
-use crate::engine::nearby::NearbyManager;
+use crate::engine::nearby::{
+    encrypt_full_bundle, import_plugins_from_bundle, FullConfigPayload, NearbyManager,
+};
 use crate::engine::oauth::run_pkce_oauth;
 use crate::engine::pairing::{export_pairing_bundle, import_pairing_bundle};
 use crate::engine::rcd::{normalize_local_path, RcloneDaemon};
 use crate::engine::session::SessionManager;
 use crate::models::{
     AnalyticsSummary, AppSettings, CatalogPlugin, CreateCryptInput, CreateJobInput,
-    CreateRemoteInput, DaemonStatus, DryRunResult, IntegrityResult, LiveStats, LocalDirListing,
-    LocalEntry, NearbyDevice, NearbyShareInfo, PairingExport, PkceOAuthInput, PluginManifest,
-    RemoteEntry, ServiceRemote, SessionHealth, TaskProgress, TransferJob, TransferRun, UpdateInfo,
-    UpdateProgress,
+    CreateRemoteInput, DaemonStatus, DryRunResult, FullSyncResult, IntegrityResult, LiveStats,
+    LocalDirListing, LocalEntry, NearbyDevice, NearbyShareInfo, PairingExport, PeerDeviceStats,
+    PkceOAuthInput, PluginManifest, RemoteEntry, ServiceRemote, SessionHealth, TaskProgress,
+    TransferJob, TransferRun, UpdateInfo, UpdateProgress,
 };
 use crate::plugins::PluginHost;
-use crate::scheduler::{compute_next_run, validate_cron, JobScheduler};
+use crate::scheduler::{compute_next_run, validate_cron, DevicePowerState, JobScheduler};
 use crate::updater::UpdateManager;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -522,9 +524,26 @@ pub async fn start_nearby_share(
     remotes: Option<Vec<String>>,
 ) -> Result<NearbyShareInfo, String> {
     let bundle = export_pairing_bundle(state.daemon.config_path(), &pin, remotes)?;
+    let rclone_conf = std::fs::read_to_string(state.daemon.config_path()).unwrap_or_default();
+    let settings = state.db.get_settings().unwrap_or_default();
+    let plugins = state.plugins.reload().await.unwrap_or_default();
+    let full_payload = FullConfigPayload {
+        rclone_conf,
+        settings,
+        plugins,
+    };
+    let encrypted_full = encrypt_full_bundle(&full_payload, &pin)?;
+
     state
         .nearby
-        .start_sharing(bundle.payload, bundle.remote_count)
+        .start_sharing(
+            bundle.payload,
+            encrypted_full,
+            bundle.remote_count,
+            Arc::clone(&state.db),
+            Arc::clone(&state.daemon),
+            Arc::clone(&state.scheduler),
+        )
         .await
 }
 
@@ -556,6 +575,126 @@ pub async fn import_from_nearby_device(
     let count = import_pairing_bundle(state.daemon.config_path(), &payload, &pin)?;
     state.sessions.refresh_all_sessions().await;
     Ok(count)
+}
+
+#[tauri::command]
+pub async fn sync_full_from_nearby_device(
+    state: State<'_, AppState>,
+    ip: String,
+    port: u16,
+    pin: String,
+) -> Result<FullSyncResult, String> {
+    let full = state.nearby.fetch_full_bundle(&ip, port, &pin).await?;
+
+    // 1. Merge rclone.conf services via temporary file so existing services are preserved
+    let mut services_imported = 0usize;
+    if !full.rclone_conf.trim().is_empty() {
+        let tmp_conf = std::env::temp_dir().join(format!(
+            "ab3_fullsync_{}.conf",
+            uuid::Uuid::new_v4()
+        ));
+        if std::fs::write(&tmp_conf, &full.rclone_conf).is_ok() {
+            services_imported = state
+                .daemon
+                .import_rclone_conf(&tmp_conf)
+                .await
+                .unwrap_or(0);
+            let _ = std::fs::remove_file(&tmp_conf);
+        }
+    }
+
+    // 2. Sync AppSettings (preserving local platform-specific autostart/metered defaults if needed)
+    let settings_synced = state.db.save_settings(&full.settings).is_ok();
+    let _ = state
+        .daemon
+        .set_bw_limit(&full.settings.global_bw_limit)
+        .await;
+
+    // 3. Import all plugins, plugin settings, and custom webhooks
+    let plugins_imported = import_plugins_from_bundle(&state.plugins, &full.plugins).await;
+
+    state.sessions.refresh_all_sessions().await;
+    Ok(FullSyncResult {
+        services_imported,
+        plugins_imported,
+        settings_synced,
+    })
+}
+
+#[tauri::command]
+pub async fn send_file_to_nearby_device(
+    state: State<'_, AppState>,
+    ip: String,
+    port: u16,
+    local_path: String,
+) -> Result<String, String> {
+    let norm = normalize_local_path(&local_path);
+    let p = PathBuf::from(&norm);
+    let fname = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+    let task_id = format!("lan-send-{ip}-{fname}");
+    state
+        .scheduler
+        .emit_task_progress(TaskProgress {
+            task_id: task_id.clone(),
+            job_id: None,
+            title: format!("Sending '{fname}' over Wi-Fi"),
+            detail: format!("Transferring directly to {ip}..."),
+            percent: None,
+            active: true,
+        })
+        .await;
+    let res = state.nearby.send_file_to_peer(&ip, port, &p).await;
+    state
+        .scheduler
+        .emit_task_progress(TaskProgress {
+            task_id,
+            job_id: None,
+            title: String::new(),
+            detail: String::new(),
+            percent: None,
+            active: false,
+        })
+        .await;
+    res
+}
+
+#[tauri::command]
+pub async fn get_nearby_peer_stats(
+    state: State<'_, AppState>,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<PeerDeviceStats>, String> {
+    let devices = state
+        .nearby
+        .discover_devices(timeout_ms.unwrap_or(2000))
+        .await?;
+    let mut stats_list = Vec::new();
+    for dev in devices {
+        if let Ok(st) = state.nearby.fetch_peer_stats(&dev.ip, dev.port).await {
+            stats_list.push(st);
+        }
+    }
+    Ok(stats_list)
+}
+
+#[tauri::command]
+pub async fn update_device_power_state(
+    state: State<'_, AppState>,
+    metered: bool,
+    battery_pct: Option<u8>,
+    charging: bool,
+) -> Result<(), String> {
+    state
+        .scheduler
+        .update_power_state(DevicePowerState {
+            metered,
+            battery_pct,
+            charging,
+        })
+        .await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -685,6 +824,15 @@ pub async fn toggle_plugin(
     enabled: bool,
 ) -> Result<PluginManifest, String> {
     state.plugins.set_enabled(&id, enabled).await
+}
+
+#[tauri::command]
+pub async fn update_plugin_settings(
+    state: State<'_, AppState>,
+    id: String,
+    settings: std::collections::HashMap<String, String>,
+) -> Result<PluginManifest, String> {
+    state.plugins.update_settings(&id, settings).await
 }
 
 #[tauri::command]

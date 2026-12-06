@@ -184,6 +184,10 @@ jobs:
               "android.permission.CAMERA",
               "android.permission.POST_NOTIFICATIONS",
               "android.permission.REQUEST_INSTALL_PACKAGES",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.WAKE_LOCK",
+              "android.permission.RECEIVE_BOOT_COMPLETED",
               "android.permission.READ_EXTERNAL_STORAGE",
               "android.permission.WRITE_EXTERNAL_STORAGE",
               "android.permission.READ_MEDIA_IMAGES",
@@ -225,9 +229,13 @@ jobs:
           $PKG_LINE
 
           import android.Manifest
+          import android.content.Context
           import android.content.Intent
+          import android.content.IntentFilter
           import android.content.pm.PackageManager
+          import android.net.ConnectivityManager
           import android.net.Uri
+          import android.os.BatteryManager
           import android.os.Build
           import android.os.Bundle
           import android.os.Environment
@@ -295,6 +303,35 @@ jobs:
                   @JavascriptInterface
                   fun requestStoragePermission() {
                       activity.runOnUiThread { activity.requestNeededPermissions() }
+                  }
+
+                  @JavascriptInterface
+                  fun openExternalUrl(url: String): Boolean {
+                      if (!url.startsWith("http://") && !url.startsWith("https://")) return false
+                      activity.runOnUiThread {
+                          try {
+                              val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                              intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                              activity.startActivity(intent)
+                          } catch (_: Exception) {}
+                      }
+                      return true
+                  }
+
+                  @JavascriptInterface
+                  fun getDevicePowerState(): String {
+                      return try {
+                          val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                          val metered = cm?.isActiveNetworkMetered ?: false
+                          val bm = activity.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                          val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
+                          val intent = activity.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                          val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                          val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+                          "{\"metered\":$metered,\"batteryPct\":$pct,\"charging\":$charging}"
+                      } catch (_: Exception) {
+                          "{\"metered\":false,\"batteryPct\":100,\"charging\":true}"
+                      }
                   }
 
                   @JavascriptInterface
